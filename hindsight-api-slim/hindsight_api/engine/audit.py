@@ -16,7 +16,6 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-import orjson
 from pydantic import BaseModel, Field
 
 from ..engine.db_utils import acquire_with_retry
@@ -134,20 +133,30 @@ def _json_default(obj: Any) -> str:
     return str(obj)
 
 
+def _str_keys(obj: Any) -> Any:
+    """Copy of obj with every dict key stringified the way _json_default renders values."""
+    if isinstance(obj, dict):
+        return {k if isinstance(k, str) else _json_default(k): _str_keys(v) for k, v in obj.items()}
+    if isinstance(obj, list | tuple):
+        return [_str_keys(v) for v in obj]
+    return obj
+
+
 def _safe_json(data: Any) -> str | None:
     """Serialize data to JSON string, returning None on failure."""
     if data is None:
         return None
     try:
-        # A recall's audit row carries its whole response; stdlib json.dumps of it was ~3.5%
-        # of the API's busy CPU in a profile at 450 recalls/s. orjson emits the same JSON
-        # document (the column is JSON, so key order and escaping are not observable). It
-        # raises TypeError on what it cannot encode (e.g. ints wider than 64 bits), which the
-        # stdlib still handles, so that stays the fallback.
+        # Request bodies come from API clients, so this stays on the stdlib encoder: every
+        # orjson release through 3.13.0 overflows its output buffer on crafted lists in
+        # dumps (GHSA-gxwc-9pfr-x84p, GHSA-x24x-6cph-g679, no fixed release). Fork
+        # divergence from upstream, which calls the orjson encoder here for CPU; return to it
+        # once a fixed orjson is locked.
         try:
-            return orjson.dumps(data, default=_json_default, option=orjson.OPT_NON_STR_KEYS).decode()
-        except TypeError:
             return json.dumps(data, default=_json_default)
+        except TypeError:
+            # Keys json cannot encode (UUID, datetime); orjson's OPT_NON_STR_KEYS took these.
+            return json.dumps(_str_keys(data), default=_json_default)
     except Exception:
         logger.debug("Failed to serialize audit data", exc_info=True)
         return None

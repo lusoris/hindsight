@@ -1,0 +1,25 @@
+# Dated exceptions for open advisories in the lockfile in this directory.
+# Schema: https://google.github.io/osv-scanner/configuration/ ([[IgnoredVulns]]).
+# osv-scanner applies this file only to lockfiles in this directory (no
+# --config in the gate), so an entry here cannot hide the same advisory in
+# another lockfile. Each entry names its category (D = 120-day rectification
+# interval) and the trigger that ends it; an entry past ignoreUntil excuses
+# nothing.
+
+[[IgnoredVulns]]
+# orjson: loads() reuses a cached object key on a 64-bit hash match without comparing the key strings (OSV summary); hindsight-integrations/langgraph/uv.lock, via langgraph -> langgraph-sdk (dev and optional extra).
+id = "GHSA-8w9h-qcf8-jg86"
+ignoreUntil = 2026-12-24
+reason = "category C, entered 2026-12-14 (10-day interval, so the expiry forces a re-check for a fixed orjson): unfixed upstream, orjson 3.13.0 (latest, PyPI 2026-12-14) is affected and no fixed release exists; the integration code calls no orjson function (grep); orjson arrives only through langgraph -> langgraph-sdk (dev and optional extra), whose own JSON use is outside hindsight's control. Trigger: an orjson release that fixes it, then lock it and drop this entry."
+
+[[IgnoredVulns]]
+# orjson: compact serializer out-of-bounds write on nested arrays (OSV summary); hindsight-integrations/langgraph/uv.lock, via langgraph -> langgraph-sdk (dev and optional extra).
+id = "GHSA-x24x-6cph-g679"
+ignoreUntil = 2026-12-24
+reason = "category C, entered 2026-12-14 (10-day interval, so the expiry forces a re-check for a fixed orjson): unfixed upstream, orjson 3.13.0 (latest, PyPI 2026-12-14) is affected and no fixed release exists; the integration code calls no orjson function (grep); orjson arrives only through langgraph -> langgraph-sdk (dev and optional extra), whose own JSON use is outside hindsight's control. Trigger: an orjson release that fixes it, then lock it and drop this entry."
+
+[[IgnoredVulns]]
+# orjson: loads() reads through a released memoryview (OSV summary); hindsight-integrations/langgraph/uv.lock, via langgraph -> langgraph-sdk (dev and optional extra).
+id = "GHSA-xx49-6mph-j9xm"
+ignoreUntil = 2026-12-24
+reason = "category C, entered 2026-12-14 (10-day interval, so the expiry forces a re-check for a fixed orjson): unfixed upstream, orjson 3.13.0 (latest, PyPI 2026-12-14) is affected and no fixed release exists; the integration code calls no orjson function (grep); orjson arrives only through langgraph -> langgraph-sdk (dev and optional extra), whose own JSON use is outside hindsight's control. Trigger: an orjson release that fixes it, then lock it and drop this entry."
