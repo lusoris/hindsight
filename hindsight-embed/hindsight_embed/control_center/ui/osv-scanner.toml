@@ -1,0 +1,25 @@
+# Dated exceptions for open advisories in the lockfile in this directory.
+# Schema: https://google.github.io/osv-scanner/configuration/ ([[IgnoredVulns]]).
+# osv-scanner applies this file only to lockfiles in this directory (no
+# --config in the gate), so an entry here cannot hide the same advisory in
+# another lockfile. Each entry names its category (D = 120-day rectification
+# interval) and the trigger that ends it; an entry past ignoreUntil excuses
+# nothing.
+
+[[IgnoredVulns]]
+# css-what: deeply nested selectors overflow the parser call stack (OSV summary); hindsight-embed/hindsight_embed/control_center/ui/package-lock.json, via @preact/preset-vite -> vite-prerender-plugin -> node-html-parser -> css-select 5.2.2.
+id = "GHSA-2xp8-p559-r942"
+ignoreUntil = 2027-04-13
+reason = "category D, entered 2026-12-14: fixed only in css-what 8.1.0, and css-select 5.2.2 (latest 5.x, ^6.1.0; node-html-parser 6.1.13 declares css-select ^5.1.0, and vite-prerender-plugin 0.5.15, the latest, still declares node-html-parser ^6.1.12) keeps css-what 6, checked with npm view on 2026-12-14. Dev-only: vite-prerender-plugin parses the UI's own prerendered HTML at build time, never request input. Trigger: a vite-prerender-plugin release on node-html-parser 9 (css-select 7, css-what 8), or a css-select 5.x release that accepts css-what>=8.1.0."
+
+[[IgnoredVulns]]
+# css-what: accepts and re-emits raw CSS structural delimiters in selectors (OSV summary); hindsight-embed/hindsight_embed/control_center/ui/package-lock.json, via @preact/preset-vite -> vite-prerender-plugin -> node-html-parser -> css-select 5.2.2.
+id = "GHSA-4x64-245j-54h4"
+ignoreUntil = 2027-04-13
+reason = "category D, entered 2026-12-14: fixed only in css-what 8.1.0, and css-select 5.2.2 (latest 5.x, ^6.1.0; node-html-parser 6.1.13 declares css-select ^5.1.0, and vite-prerender-plugin 0.5.15, the latest, still declares node-html-parser ^6.1.12) keeps css-what 6, checked with npm view on 2026-12-14. Dev-only: vite-prerender-plugin parses the UI's own prerendered HTML at build time, never request input. Trigger: a vite-prerender-plugin release on node-html-parser 9 (css-select 7, css-what 8), or a css-select 5.x release that accepts css-what>=8.1.0."
+
+[[IgnoredVulns]]
+# css-what: serializing deeply nested selector ASTs exhausts the call stack (OSV summary); hindsight-embed/hindsight_embed/control_center/ui/package-lock.json, via @preact/preset-vite -> vite-prerender-plugin -> node-html-parser -> css-select 5.2.2.
+id = "GHSA-9j36-46c5-8qff"
+ignoreUntil = 2027-04-13
+reason = "category D, entered 2026-12-14: fixed only in css-what 8.1.0, and css-select 5.2.2 (latest 5.x, ^6.1.0; node-html-parser 6.1.13 declares css-select ^5.1.0, and vite-prerender-plugin 0.5.15, the latest, still declares node-html-parser ^6.1.12) keeps css-what 6, checked with npm view on 2026-12-14. Dev-only: vite-prerender-plugin parses the UI's own prerendered HTML at build time, never request input. Trigger: a vite-prerender-plugin release on node-html-parser 9 (css-select 7, css-what 8), or a css-select 5.x release that accepts css-what>=8.1.0."
