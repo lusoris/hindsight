@@ -289,7 +289,7 @@ def _graph_default(obj: Any) -> Any:
 
 
 def _graph_json(data: Any) -> bytes:
-    """Compact UTF-8 JSON of the graph payload, byte-shaped like the orjson encoder output."""
+    """Compact UTF-8 JSON of the graph payload, the same values as the orjson encoder output."""
     return compact_json.dumps(data, _graph_default).encode()
 
 

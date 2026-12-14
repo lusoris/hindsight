@@ -46,7 +46,40 @@
     "undici": ">=6.29.1 <7.0.0",
     "browserslist": ">=4.28.7 <5.0.0",
     "simple-git": ">=4.0.1 <5.0.0",
-    "cross-spawn": ">=7.1.1 <8.0.0"
+    "cross-spawn": ">=7.1.1 <8.0.0",
+    "@npmcli/arborist": {
+      "minimatch": ">=11.0.8 <12.0.0"
+    },
+    "@npmcli/map-workspaces": {
+      "minimatch": ">=11.0.8 <12.0.0"
+    },
+    "@oclif/core": {
+      "minimatch": ">=11.0.8 <12.0.0"
+    },
+    "@tufjs/models": {
+      "minimatch": ">=11.0.8 <12.0.0"
+    },
+    "@yeoman/conflicter": {
+      "minimatch": ">=11.0.8 <12.0.0"
+    },
+    "@yeoman/transform": {
+      "minimatch": ">=11.0.8 <12.0.0"
+    },
+    "ignore-walk": {
+      "minimatch": ">=11.0.8 <12.0.0"
+    },
+    "mem-fs-editor": {
+      "minimatch": ">=11.0.8 <12.0.0"
+    },
+    "multimatch@>=7": {
+      "minimatch": ">=11.0.8 <12.0.0"
+    },
+    "archiver-utils": {
+      "glob": "^14.0.7"
+    },
+    "mocha": {
+      "glob": "^14.0.7"
+    }
   },
   "engines": {
     "node": ">=20",

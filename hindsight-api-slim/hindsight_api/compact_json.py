@@ -18,6 +18,8 @@ The stdlib encoder differs from orjson in four ways this module closes:
   dataclasses (their public fields) itself and asks ``default`` only about the rest; the
   stdlib asks ``default`` about all of them.
 
+Small floats keep the stdlib spelling (``1e-07``, orjson ``1e-7``), the same value to any parser.
+
 The fast path is one stdlib call; only a payload that hits a non-finite float or a
 non-string key pays for the normalising walk.
 """
