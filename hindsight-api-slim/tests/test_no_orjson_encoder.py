@@ -10,8 +10,11 @@ orjson produced and keep the encoder from coming back.
 import ast
 import json
 import math
+import re
 import uuid
-from datetime import UTC, datetime
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, time
+from enum import Enum, IntEnum
 from pathlib import Path
 
 import pytest
@@ -22,32 +25,77 @@ from hindsight_api.engine.audit import _safe_json
 
 _PACKAGE = Path(__file__).resolve().parent.parent / "hindsight_api"
 
+
+class _Level(Enum):
+    HIGH = "high"
+    LOW = 1
+
+
+class _Rank(IntEnum):
+    FIRST = 1
+
+
+@dataclass
+class _Row:
+    level: _Level
+    at: date
+    _hidden: int = 0
+
+
 # The shapes the advisories name: strings followed by numbers in one list, nested arrays.
 _CRAFTED = {"tags": ["x" * 4096, "é" * 512, 1, 2.5, 3], "nested": [[[[[1]]]], [["a", 2]]]}
 
 
+# What the package may take from orjson. Everything else counts as a use of the encoder.
+_DECODER = {"loads", "JSONDecodeError"}
+_MODULE_NAME = re.compile(r"orjson(\.\w+)*")
+
+
 def _encoder_uses(source: str) -> list[int]:
-    """Lines that reach orjson's encoder: orjson.dumps under any alias, or dumps imported from it."""
+    """Lines that reach orjson other than through its decoder.
+
+    An allow-list, so a spelling nobody thought of fails instead of passing: the module may be
+    bound by ``import orjson [as x]`` and then only read as ``x.loads`` (or the getattr form),
+    or ``loads`` imported from it. Rebinding the module, passing it on, reaching it through
+    another module, naming it in a string or using FastAPI's ORJSONResponse is an offence.
+    """
     tree = ast.parse(source)
-    modules = {"orjson"}
-    lines = []
+    modules = {
+        alias.asname or alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+        if alias.name == "orjson"
+    }
+    decoder_reads: set[ast.AST] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            modules |= {alias.asname or alias.name for alias in node.names if alias.name == "orjson"}
-        elif isinstance(node, ast.ImportFrom) and node.module == "orjson":
-            lines += [node.lineno for alias in node.names if alias.name in {"dumps", "*"}]
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and node.attr == "dumps":
-            if isinstance(node.value, ast.Name) and node.value.id in modules:
-                lines.append(node.lineno)
+        if isinstance(node, ast.Attribute) and node.attr in _DECODER:
+            decoder_reads.add(node.value)
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr":
-            target = node.args[0] if node.args else None
-            name = node.args[1] if len(node.args) > 1 else None
-            # A literal attribute other than dumps (getattr(oj, "loads")) selects the decoder;
-            # a computed one could be dumps, so it counts as a use.
-            literal = isinstance(name, ast.Constant) and isinstance(name.value, str)
-            if isinstance(target, ast.Name) and target.id in modules and (not literal or name.value == "dumps"):
-                lines.append(node.lineno)
+            match node.args:
+                case [target, ast.Constant(value=str(name)), *_] if name in _DECODER:
+                    decoder_reads.add(target)
+    lines = set()
+    for node in ast.walk(tree):
+        match node:
+            case ast.Import(names=names):
+                bad = any(alias.name.startswith("orjson.") for alias in names)
+            case ast.ImportFrom(module=module, names=names):
+                taken = {alias.name for alias in names}
+                if _MODULE_NAME.fullmatch(module or ""):
+                    bad = not taken <= _DECODER
+                else:
+                    bad = bool(taken & {"orjson", "ORJSONResponse"})
+            case ast.Name(id=name):
+                bad = name == "ORJSONResponse" or (name in modules and node not in decoder_reads)
+            case ast.Attribute(attr=attr):
+                bad = attr in {"orjson", "ORJSONResponse"}
+            case ast.Constant(value=str(text)):
+                bad = _MODULE_NAME.fullmatch(text) is not None
+            case _:
+                bad = False
+        if bad:
+            lines.add(node.lineno)
     return sorted(lines)
 
 
@@ -62,6 +110,16 @@ def _encoder_uses(source: str) -> list[int]:
         "import orjson as oj\ngetattr(oj, 'dumps')(x)\n",
         "import orjson as oj\ngetattr(oj, name)(x)\n",
         "import orjson\nencode = orjson.dumps\n",
+        "import orjson\nx = orjson\nx.dumps(a)\n",
+        "import orjson.orjson\n",
+        "import orjson\norjson.__dict__['dumps'](a)\n",
+        "import orjson\npartial(getattr, orjson)('dumps')(a)\n",
+        "import importlib\nimportlib.import_module('orjson').dumps(a)\n",
+        "__import__('orjson').dumps(a)\n",
+        "from hindsight_api.engine import embeddings\nembeddings.orjson.dumps(a)\n",
+        "from hindsight_api.engine.embeddings import orjson\norjson.loads(a)\n",
+        "from fastapi.responses import ORJSONResponse\n",
+        "from fastapi import responses\nresponses.ORJSONResponse(a)\n",
     ],
 )
 def test_guard_catches_every_spelling_of_the_encoder(source: str) -> None:
@@ -69,7 +127,10 @@ def test_guard_catches_every_spelling_of_the_encoder(source: str) -> None:
 
 
 def test_guard_allows_the_decoder() -> None:
-    source = "import orjson as oj\noj.loads(b'{}')\ngetattr(oj, 'loads')(b'{}')\nfrom orjson import loads\n"
+    source = (
+        "import orjson as oj\noj.loads(b'{}')\ngetattr(oj, 'loads')(b'{}')\nfrom orjson import loads\n"
+        "try:\n    pass\nexcept oj.JSONDecodeError:\n    pass\n"
+    )
     assert _encoder_uses(source) == []
 
 
@@ -141,3 +202,16 @@ def test_graph_json_rejects_unknown_values_like_orjson() -> None:
 
 def test_graph_json_round_trips_crafted_lists() -> None:
     assert json.loads(_graph_json(_CRAFTED)) == _CRAFTED
+
+
+@pytest.mark.parametrize("encode", [_safe_json, lambda data: _graph_json(data).decode()], ids=["audit", "graph"])
+def test_types_orjson_encodes_itself_keep_its_spelling(encode) -> None:
+    # Expected text read off orjson 3.13.0 for the same values.
+    data = {
+        "enum": [_Level.HIGH, _Level.LOW, _Rank.FIRST],
+        "row": _Row(_Level.HIGH, date(2026, 12, 14)),
+        "time": time(1, 2, 3),
+    }
+    assert encode(data) == '{"enum":["high",1,1],"row":{"level":"high","at":"2026-12-14"},"time":"01:02:03"}'
+    assert encode({_Level.HIGH: 1, _Level.LOW: 2}) == '{"high":1,"1":2}'
+    assert encode({"nan": _Row(math.nan, date(2026, 1, 1))}) == '{"nan":{"level":null,"at":"2026-01-01"}}'

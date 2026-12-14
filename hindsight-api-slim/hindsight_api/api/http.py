@@ -283,12 +283,8 @@ from hindsight_api.schema_context import _current_schema
 logger = logging.getLogger(__name__)
 
 
-def _graph_default(obj: Any) -> str:
-    """Encode the graph payload's non-JSON values as orjson did: datetimes ISO 8601, UUIDs as text."""
-    if isinstance(obj, datetime):
-        return obj.isoformat()
-    if isinstance(obj, uuid.UUID):
-        return str(obj)
+def _graph_default(obj: Any) -> Any:
+    """Reject what compact_json does not encode natively, as orjson did on this route."""
     raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 
