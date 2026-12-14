@@ -19,6 +19,8 @@ import logging
 from unittest.mock import patch
 
 import httpx
+
+# nosemgrep: codacy.python.openai.import-without-guardrails -- the tests build clients with a dummy key and no prompt reaches a model, so there is nothing to guard; category D, expires 2027-04-12
 import openai
 import pytest
 
