@@ -13,11 +13,12 @@ dependencies = [
     #   thread, clearing its event loop, so the next hindsight-client call hit an aiohttp session
     #   bound to a dead loop ("Timeout context manager should be used inside a task"), which broke
     #   local_embedded outright. Keep hindsight-client at >=0.10.1 rather than widening it back.
-    # - hindsight-embed 0.10.3: the first release that keeps our PYTHONPATH out of the daemon and
-    #   starts it without a visible console window on Windows. Hermes env rebuilds keep whatever
-    #   already satisfies the floor, so 0.10.1 stayed installed until the floor moved (#6506).
+    # - hindsight-embed 1.3.1: it starts the hindsight-api release of its own version, and 1.3.1 is
+    #   the first one that starts on openai 3. Every release allows openai 3 ("openai>=1.66.0"), so
+    #   an older daemon resolves it and raises TypeError. Hermes env rebuilds keep whatever already
+    #   satisfies the floor, so an older embed stays installed until the floor moves past it.
     "hindsight-client>=0.10.1,<2",
-    "hindsight-embed>=0.10.3,<2",
+    "hindsight-embed>=1.3.1,<2",
 ]
 
 # The plugin is loaded from a directory by Hermes, not installed as a distribution.

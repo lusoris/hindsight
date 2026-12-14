@@ -142,6 +142,23 @@ def test_the_plugin_never_depends_on_hindsight_all_again():
                     assert not banned(alias.name), f"{name}:{node.lineno} imports {alias.name}"
 
 
+def test_the_embed_floor_excludes_daemons_that_cannot_start_on_openai_3():
+    """hindsight-embed starts the hindsight-api release of its own version. Releases before 1.3.1
+    allow openai 3 but raise TypeError on it, and a rebuild keeps whatever satisfies the floor."""
+    import tomllib
+    from pathlib import Path
+
+    from packaging.requirements import Requirement
+
+    root = Path(embedded.__file__).resolve().parent
+    declared = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    requirements = [Requirement(spec) for spec in declared["project"]["dependencies"]]
+    (embed,) = [r for r in requirements if r.name == "hindsight-embed"]
+    assert not embed.specifier.contains("0.10.3")
+    assert not embed.specifier.contains("1.3.0")
+    assert embed.specifier.contains("1.3.1")
+
+
 def test_the_start_worker_reconciles_the_profile_env_before_the_daemon_boots(monkeypatch, tmp_path):
     """Ordering is load-bearing: the daemon reads the profile .env at boot, so a drifted file must
     be rewritten (and a running daemon stopped) BEFORE the client is built — building it is what

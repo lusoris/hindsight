@@ -73,6 +73,15 @@ database (`~/.pg0/instances/hindsight-embed-<profile>/`) and the profile env
 (`~/.hindsight/profiles/<profile>.env`) are the same files, read the same way. No migration step, no
 re-setup.
 
+The exception is a machine that has `HINDSIGHT_API_DATABASE_URL` set. Embed releases before 1.2.0
+ignored it and used the profile's own database; newer ones connect to that URL, so earlier memories
+seem to be missing. They are still in the profile's database. To keep using it, add this line to the
+profile env:
+
+```bash
+HINDSIGHT_EMBED_API_DATABASE_URL=pg0://hindsight-embed-<profile>
+```
+
 The plugin no longer calls `tools.lazy_deps.install_specs` from anywhere. On package-manager Hermes
 that is a retired shim which handed the process to the updater and exited instead of installing, so
 every `hermes` invocation became a ~40s "update" that drained `hermes-gateway` and still left the
@@ -411,10 +420,15 @@ These are used **only when there is no config file at all**. Once `hermes memory
 
 ## Client Version
 
-Requires `hindsight-client >= 0.10.1` and, for `local_embedded`, `hindsight-embed >= 0.10.1`. A version below
+Requires `hindsight-client >= 0.10.1` and, for `local_embedded`, `hindsight-embed >= 1.3.1`. A client below
 the floor only logs a warning; `hermes plugins update hindsight` moves the environment.
 
-The floor is 0.10.1 rather than the 0.6.1 this plugin needs at the API level because
+`hindsight-embed` starts the Hindsight server of its own version, and 1.3.1 is the first one that
+starts with the OpenAI Python SDK 3.x. A daemon that is already running keeps its old version until it
+stops: after `idle_timeout` seconds without a request, or at once with
+`hindsight-embed -p <profile> daemon stop`. The next request starts the new one.
+
+The client floor is 0.10.1 rather than the 0.6.1 this plugin needs at the API level because
 `hindsight-embed` 0.10.0 breaks `local_embedded` outright: its daemon probe cleared the calling
 thread's event loop, so the next client call failed with `Timeout context manager should be used
 inside a task`. If you installed between 2026-09-14 and 2026-09-21, run `hermes update` (or
@@ -457,7 +471,7 @@ rebuild dropped the plugin member. Run `hermes pm repair` and restart Hermes to 
 process, and first use downloads it if no `hindsight-api` binary is present yet.
 
 **`Timeout context manager should be used inside a task`** — `hindsight-embed` 0.10.0. Run
-`hermes plugins update hindsight` to move to the 0.10.1 floor.
+`hermes plugins update hindsight` to move to the current floor.
 
 **Local daemon not starting** — check the logs:
 
