@@ -42,7 +42,11 @@ def _encoder_uses(source: str) -> list[int]:
                 lines.append(node.lineno)
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr":
             target = node.args[0] if node.args else None
-            if isinstance(target, ast.Name) and target.id in modules:
+            name = node.args[1] if len(node.args) > 1 else None
+            # A literal attribute other than dumps (getattr(oj, "loads")) selects the decoder;
+            # a computed one could be dumps, so it counts as a use.
+            literal = isinstance(name, ast.Constant) and isinstance(name.value, str)
+            if isinstance(target, ast.Name) and target.id in modules and (not literal or name.value == "dumps"):
                 lines.append(node.lineno)
     return sorted(lines)
 
@@ -56,6 +60,7 @@ def _encoder_uses(source: str) -> list[int]:
         "from orjson import dumps as encode\n",
         "from orjson import *\n",
         "import orjson as oj\ngetattr(oj, 'dumps')(x)\n",
+        "import orjson as oj\ngetattr(oj, name)(x)\n",
         "import orjson\nencode = orjson.dumps\n",
     ],
 )
@@ -64,7 +69,8 @@ def test_guard_catches_every_spelling_of_the_encoder(source: str) -> None:
 
 
 def test_guard_allows_the_decoder() -> None:
-    assert _encoder_uses("import orjson as oj\noj.loads(b'{}')\nfrom orjson import loads\n") == []
+    source = "import orjson as oj\noj.loads(b'{}')\ngetattr(oj, 'loads')(b'{}')\nfrom orjson import loads\n"
+    assert _encoder_uses(source) == []
 
 
 def test_package_never_calls_the_orjson_encoder() -> None:
