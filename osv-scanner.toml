@@ -102,7 +102,7 @@ reason = "category D, entered 2026-12-14: fixed only in css-what 8.1.0, and ever
 # glob: absolute ignore pattern silently bypassed when root/cwd is set (OSV summary); root package-lock.json, glob 7.2.3 via jest 29 (hindsight-clients/typescript dev).
 id = "GHSA-c6wh-w8c3-cv3g"
 ignoreUntil = 2027-04-13
-reason = "category D, entered 2026-12-14: fixed only in glob 14.0.6, and glob 7.2.3 sits under @jest/reporters, jest-config and jest-runtime 29.7.0 (latest 29.x, ^7.1.3) and test-exclude 6.0.0 (^7.1.4), checked with npm view <parent>@<major> dependencies.glob on 2026-12-14; jest 30 is a major upgrade of the TypeScript client test runner. Dev-only test tooling with patterns from jest config. Trigger: the TypeScript client moving to jest 30 (glob ^13 parents, then the existing glob 13 -> 14 override), or a glob 7.x fix."
+reason = "category D, entered 2026-12-14: fixed only in glob 14.0.6, and glob 7.2.3 sits under @jest/reporters, jest-config and jest-runtime 29.7.0 (latest 29.x, ^7.1.3) and test-exclude 6.0.0 (^7.1.4), checked with npm view <parent>@<major> dependencies.glob on 2026-12-14; jest 30 is a major upgrade of the TypeScript client test runner. Dev-only test tooling with patterns from jest config. Trigger: the TypeScript client moving to jest 30 (glob ^13 parents), then a root package.json glob 13 -> 14 override (the integration manifests' overrides do not reach this lockfile), or a glob 7.x fix."
 
 [[IgnoredVulns]]
 # orjson: loads() reuses a cached object key on a 64-bit hash match without comparing the key strings (OSV summary); root uv.lock, via hindsight-api-slim (direct dependency, also langsmith and litellm).

@@ -6,7 +6,6 @@ Provides fire-and-forget audit logging of all mutating and core operations
 
 from __future__ import annotations
 
-import json
 import logging
 import time
 import uuid
@@ -18,6 +17,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from .. import compact_json
 from ..engine.db_utils import acquire_with_retry
 from ..models import RequestContext
 from .background_writes import PendingWrites
@@ -133,30 +133,14 @@ def _json_default(obj: Any) -> str:
     return str(obj)
 
 
-def _str_keys(obj: Any) -> Any:
-    """Copy of obj with every dict key stringified the way _json_default renders values."""
-    if isinstance(obj, dict):
-        return {k if isinstance(k, str) else _json_default(k): _str_keys(v) for k, v in obj.items()}
-    if isinstance(obj, list | tuple):
-        return [_str_keys(v) for v in obj]
-    return obj
-
-
 def _safe_json(data: Any) -> str | None:
     """Serialize data to JSON string, returning None on failure."""
     if data is None:
         return None
     try:
-        # Request bodies come from API clients, so this stays on the stdlib encoder: every
-        # orjson release through 3.13.0 overflows its output buffer on crafted lists in
-        # dumps (GHSA-gxwc-9pfr-x84p, GHSA-x24x-6cph-g679, no fixed release). Fork
-        # divergence from upstream, which calls the orjson encoder here for CPU; return to it
-        # once a fixed orjson is locked.
-        try:
-            return json.dumps(data, default=_json_default)
-        except TypeError:
-            # Keys json cannot encode (UUID, datetime); orjson's OPT_NON_STR_KEYS took these.
-            return json.dumps(_str_keys(data), default=_json_default)
+        # Request bodies come from API clients, so this stays off orjson's encoder while it
+        # is unfixed; compact_json keeps the output orjson-shaped (see that module).
+        return compact_json.dumps(data, _json_default)
     except Exception:
         logger.debug("Failed to serialize audit data", exc_info=True)
         return None
