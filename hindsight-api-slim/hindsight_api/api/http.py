@@ -20,11 +20,11 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 from urllib.parse import quote, unquote
 
-import orjson
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+from hindsight_api import compact_json
 from hindsight_api.api.admission import AdmissionAbandoned, AdmissionRejected, build_controller_from_config
 from hindsight_api.api.disconnect import ClientDisconnectCancellationMiddleware, get_scope_cancellation_token
 from hindsight_api.api.observability import HttpObservabilityMiddleware
@@ -281,6 +281,16 @@ from hindsight_api.models import RequestContext
 from hindsight_api.schema_context import _current_schema
 
 logger = logging.getLogger(__name__)
+
+
+def _graph_default(obj: Any) -> Any:
+    """Reject what compact_json does not encode natively, as orjson did on this route."""
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
+def _graph_json(data: Any) -> bytes:
+    """Compact UTF-8 JSON of the graph payload, the same values as the orjson encoder output."""
+    return compact_json.dumps(data, _graph_default).encode()
 
 
 def _internal_error(exc: Exception, where: str) -> HTTPException:
@@ -4964,8 +4974,12 @@ def _register_routes(app: FastAPI):
                 raise HTTPException(status_code=_CLIENT_CLOSED_REQUEST_STATUS_CODE, detail=token.reason)
             # The engine builds this dict to GraphDataResponse's shape (tests/test_graph_assembly.py
             # holds it to that). Validating thousands of nodes against the model holds the event loop
-            # for a second or more (#5703); orjson encodes the same JSON in milliseconds.
-            return Response(content=orjson.dumps(data), media_type="application/json")
+            # for a second or more (#5703), so the dict is encoded directly. The stdlib encoder,
+            # not orjson: node text is retained content, and every orjson release through
+            # 3.13.0 overflows its output buffer on crafted lists in dumps (GHSA-gxwc-9pfr-x84p,
+            # GHSA-x24x-6cph-g679, no fixed release). Fork divergence from upstream, which calls
+            # the orjson encoder here; return to it once a fixed orjson is locked.
+            return Response(content=_graph_json(data), media_type="application/json")
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
         except (AuthenticationError, HTTPException):

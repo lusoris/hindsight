@@ -6,7 +6,6 @@ Provides fire-and-forget audit logging of all mutating and core operations
 
 from __future__ import annotations
 
-import json
 import logging
 import time
 import uuid
@@ -16,9 +15,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-import orjson
 from pydantic import BaseModel, Field
 
+from .. import compact_json
 from ..engine.db_utils import acquire_with_retry
 from ..models import RequestContext
 from .background_writes import PendingWrites
@@ -139,15 +138,9 @@ def _safe_json(data: Any) -> str | None:
     if data is None:
         return None
     try:
-        # A recall's audit row carries its whole response; stdlib json.dumps of it was ~3.5%
-        # of the API's busy CPU in a profile at 450 recalls/s. orjson emits the same JSON
-        # document (the column is JSON, so key order and escaping are not observable). It
-        # raises TypeError on what it cannot encode (e.g. ints wider than 64 bits), which the
-        # stdlib still handles, so that stays the fallback.
-        try:
-            return orjson.dumps(data, default=_json_default, option=orjson.OPT_NON_STR_KEYS).decode()
-        except TypeError:
-            return json.dumps(data, default=_json_default)
+        # Request bodies come from API clients, so this stays off orjson's encoder while it
+        # is unfixed; compact_json keeps the output orjson-shaped (see that module).
+        return compact_json.dumps(data, _json_default)
     except Exception:
         logger.debug("Failed to serialize audit data", exc_info=True)
         return None
