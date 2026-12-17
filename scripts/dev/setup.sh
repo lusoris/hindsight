@@ -121,7 +121,7 @@ ensure_node() {
     fi
 
     have node || { warn "node not on PATH after install — open a new shell and re-run"; exit 1; }
-    node_usable || { warn "node $(node --version) is still too old (needs 20.19+ or 22.12+) — upgrade it and re-run"; exit 1; }
+    node_usable || { warn "$(command -v node) comes first on PATH and is still $(node --version) (needs 20.19+ or 22.12+) — upgrade or remove that one (nvm: nvm install 22) and re-run"; exit 1; }
     ok "installed (node $(node --version), npm $(npm --version))"
     SUMMARY+=("node: installed ($(node --version))")
 }
