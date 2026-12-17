@@ -93,6 +93,9 @@ ensure_node() {
         SUMMARY+=("node: present ($(node --version))")
         return
     fi
+    # Stay in the release line the host is on: apt does not go back from 22.x to 20.x.
+    local line="$NODE_MIN_MAJOR"
+    if have node && [ "$(node_major)" -gt "$NODE_MIN_MAJOR" ]; then line=22; fi
     if have node; then
         warn "node $(node --version) is too old (needs 20.19+ or 22.12+) — upgrading"
     fi
@@ -103,10 +106,10 @@ ensure_node() {
         info "installing via Homebrew..."
         brew install node
     elif have apt-get; then
-        info "installing via apt (NodeSource ${NODE_MIN_MAJOR}.x)..."
+        info "installing via apt (NodeSource ${line}.x)..."
         local SUDO=""
         [ "$(id -u)" -ne 0 ] && have sudo && SUDO="sudo"
-        curl -fsSL "https://deb.nodesource.com/setup_${NODE_MIN_MAJOR}.x" | $SUDO bash -
+        curl -fsSL "https://deb.nodesource.com/setup_${line}.x" | $SUDO bash -
         $SUDO apt-get install -y nodejs
     else
         info "installing via nvm..."
@@ -116,12 +119,12 @@ ensure_node() {
         fi
         # shellcheck disable=SC1091
         . "$NVM_DIR/nvm.sh"
-        nvm install "$NODE_MIN_MAJOR"
-        nvm alias default "$NODE_MIN_MAJOR"
+        nvm install "$line"
+        nvm alias default "$line"
     fi
 
     have node || { warn "node not on PATH after install — open a new shell and re-run"; exit 1; }
-    node_usable || { warn "$(command -v node) comes first on PATH and is still $(node --version) (needs 20.19+ or 22.12+) — upgrade or remove that one (nvm: nvm install 22) and re-run"; exit 1; }
+    node_usable || { warn "$(command -v node) comes first on PATH and is still $(node --version) (needs 20.19+ or 22.12+) — upgrade or remove that one (nvm: nvm install ${line}) and re-run"; exit 1; }
     ok "installed (node $(node --version), npm $(npm --version))"
     SUMMARY+=("node: installed ($(node --version))")
 }
