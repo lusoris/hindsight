@@ -54,7 +54,10 @@
       "minimatch": ">=11.0.8 <12.0.0"
     },
     "@oclif/core": {
-      "minimatch": ">=11.0.8 <12.0.0"
+      "minimatch": ">=11.0.8 <12.0.0",
+      "filelist": {
+        "minimatch": "^5.1.9"
+      }
     },
     "@tufjs/models": {
       "minimatch": ">=11.0.8 <12.0.0"
