@@ -79,15 +79,22 @@ ensure_uv() {
 
 node_major() { node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0; }
 
+# The docs build loads an ES module with require(). Node has that on by default from 20.19 in the 20 line and from
+# 22.12 in the 22 line, so one lowest version cannot express it; ask node itself instead.
+node_usable() {
+    have node && [ "$(node_major)" -ge "$NODE_MIN_MAJOR" ] &&
+        node -e 'process.exit(process.features.require_module ? 0 : 1)' 2>/dev/null
+}
+
 ensure_node() {
     step "Node.js + npm"
-    if have node && [ "$(node_major)" -ge "$NODE_MIN_MAJOR" ]; then
+    if node_usable; then
         ok "already installed (node $(node --version), npm $(npm --version))"
         SUMMARY+=("node: present ($(node --version))")
         return
     fi
     if have node; then
-        warn "node $(node --version) is older than v${NODE_MIN_MAJOR} — upgrading"
+        warn "node $(node --version) is too old (needs 20.19+ or 22.12+) — upgrading"
     fi
 
     # Pick the most appropriate installer for the host. Order matters: prefer a
@@ -114,6 +121,7 @@ ensure_node() {
     fi
 
     have node || { warn "node not on PATH after install — open a new shell and re-run"; exit 1; }
+    node_usable || { warn "node $(node --version) is still too old (needs 20.19+ or 22.12+) — upgrade it and re-run"; exit 1; }
     ok "installed (node $(node --version), npm $(npm --version))"
     SUMMARY+=("node: installed ($(node --version))")
 }
