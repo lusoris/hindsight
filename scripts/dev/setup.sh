@@ -79,25 +79,15 @@ ensure_uv() {
 
 node_major() { node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0; }
 
-# The docs build loads an ES module with require(). Node has that on by default from 20.19 in the 20 line and from
-# 22.12 in the 22 line, so one lowest version cannot express it; ask node itself instead.
-node_usable() {
-    have node && [ "$(node_major)" -ge "$NODE_MIN_MAJOR" ] &&
-        node -e 'process.exit(process.features.require_module ? 0 : 1)' 2>/dev/null
-}
-
 ensure_node() {
     step "Node.js + npm"
-    if node_usable; then
+    if have node && [ "$(node_major)" -ge "$NODE_MIN_MAJOR" ]; then
         ok "already installed (node $(node --version), npm $(npm --version))"
         SUMMARY+=("node: present ($(node --version))")
         return
     fi
-    # Stay in the release line the host is on: apt does not go back from 22.x to 20.x.
-    local line="$NODE_MIN_MAJOR"
-    if have node && [ "$(node_major)" -gt "$NODE_MIN_MAJOR" ]; then line=22; fi
     if have node; then
-        warn "node $(node --version) is too old (needs 20.19+ or 22.12+) — upgrading"
+        warn "node $(node --version) is older than v${NODE_MIN_MAJOR} — upgrading"
     fi
 
     # Pick the most appropriate installer for the host. Order matters: prefer a
@@ -106,10 +96,10 @@ ensure_node() {
         info "installing via Homebrew..."
         brew install node
     elif have apt-get; then
-        info "installing via apt (NodeSource ${line}.x)..."
+        info "installing via apt (NodeSource ${NODE_MIN_MAJOR}.x)..."
         local SUDO=""
         [ "$(id -u)" -ne 0 ] && have sudo && SUDO="sudo"
-        curl -fsSL "https://deb.nodesource.com/setup_${line}.x" | $SUDO bash -
+        curl -fsSL "https://deb.nodesource.com/setup_${NODE_MIN_MAJOR}.x" | $SUDO bash -
         $SUDO apt-get install -y nodejs
     else
         info "installing via nvm..."
@@ -119,14 +109,21 @@ ensure_node() {
         fi
         # shellcheck disable=SC1091
         . "$NVM_DIR/nvm.sh"
-        nvm install "$line"
-        nvm alias default "$line"
+        nvm install "$NODE_MIN_MAJOR"
+        nvm alias default "$NODE_MIN_MAJOR"
     fi
 
     have node || { warn "node not on PATH after install — open a new shell and re-run"; exit 1; }
-    node_usable || { warn "$(command -v node) comes first on PATH and is still $(node --version) (needs 20.19+ or 22.12+) — upgrade or remove that one (nvm: nvm install ${line}) and re-run"; exit 1; }
     ok "installed (node $(node --version), npm $(npm --version))"
     SUMMARY+=("node: installed ($(node --version))")
+}
+
+# The docs build loads an ES module with require(), which Node does by default from 20.19 and from 22.12. Ask node
+# itself, and stop before the long steps. Upgrading is left to the user: the installer above may not own this node.
+check_docs_node() {
+    node -e 'process.exit(process.features.require_module ? 0 : 1)' && return
+    warn "--with-docs needs Node 20.19+ or 22.12+, found $(node --version) at $(command -v node) — upgrade it or drop --with-docs"
+    exit 1
 }
 
 ensure_rust() {
@@ -321,6 +318,7 @@ printf '\033[1mHindsight dev setup\033[0m  (root: %s)\n' "$ROOT_DIR"
 
 ensure_uv
 ensure_node
+[ "$WITH_DOCS" = true ] && [ "$SKIP_BUILD" = false ] && check_docs_node
 ensure_rust
 ensure_env_file
 setup_git_hooks
