@@ -9,91 +9,37 @@
 # excuses nothing; renew it only with a fresh check of the trigger.
 
 [[IgnoredVulns]]
-# filelock UnixFileLock truncates a file renamed or hard-linked onto the lock path; Dependabot #400, root uv.lock.
-id = "GHSA-69hj-f68j-2879"
-ignoreUntil = 2027-03-02
-reason = "category D, entered 2026-11-02: fixed in filelock 4.2.1, but every litellm release through 1.106.6 requires filelock<4.0, so the fix means downgrading litellm to 1.103.10; the lock moves to 3.32.7 meanwhile. Trigger: a litellm release that allows filelock>=4.2.1."
-
-[[IgnoredVulns]]
-# filelock WindowsFileLock ignores the requested mode; Dependabot #401, root uv.lock.
-id = "GHSA-8mx5-7m5m-r77g"
-ignoreUntil = 2027-03-02
-reason = "category D, entered 2026-11-02: same litellm filelock<4.0 cap as GHSA-69hj-f68j-2879, and the flaw is Windows-only. Trigger: a litellm release that allows filelock>=4.2.1."
-
-[[IgnoredVulns]]
 # diskcache pickle deserialization (CVE-2025-69872); Dependabot #327, root uv.lock, via llama-cpp-python (local-llm extra).
 id = "GHSA-w8v5-vhqr-4h9v"
 ignoreUntil = 2027-03-02
 reason = "category D, entered 2026-11-02: no patched diskcache release exists (last release 5.6.3, 2023); hindsight starts llama_cpp.server with --cache_type ram as the last argument, so HINDSIGHT_API_LLAMACPP_EXTRA_ARGS cannot override it (argparse keeps the last value), refuses a --config_file in those args and drops an inherited CONFIG_FILE (engine/providers/llamacpp_llm.py, tests/test_llamacpp_cache_type.py); the disk backend that unpickles entries cannot be selected through hindsight. Trigger: a patched diskcache release, or llama-cpp-python dropping it."
 
 [[IgnoredVulns]]
-# minimatch globparts amplification denial of service; Dependabot #404, #406, #421, #427 (coding-agents, eliza, zapier and root package-lock.json).
-id = "GHSA-g3hv-75wg-m249"
-ignoreUntil = 2027-03-02
-reason = "category D, entered 2026-11-02: the only fixed release is minimatch 11.0.1, and every copy in the four locks sits under a parent that declares minimatch 3, 5, 9 or 10 (glob 7/8/10/13, eslint 9, typescript-estree 8, @redocly/openapi-core 1, @opencode/util 2.0.3, mocha 10, @oclif/core 4, yeoman, serve-handler) with no same-major parent release allowing 11; patterns come from trusted local config and build tooling, not request input. Trigger: parent releases that accept minimatch>=11.0.1."
+# glob: absolute ignore pattern silently bypassed when root/cwd is set (OSV summary); root package-lock.json, glob 7.2.3 via jest 29 (hindsight-clients/typescript dev).
+id = "GHSA-c6wh-w8c3-cv3g"
+ignoreUntil = 2027-04-13
+reason = "category D, entered 2026-12-14: fixed only in glob 14.0.6, and glob 7.2.3 sits under @jest/reporters, jest-config and jest-runtime 29.7.0 (latest 29.x, ^7.1.3) and test-exclude 6.0.0 (^7.1.4), checked with npm view <parent>@<major> dependencies.glob on 2026-12-14; an override to glob 14 breaks them, because glob 14 has no default export and is not a function: @jest/reporters throws on a per-path coverageThreshold and test-exclude 6 cannot promisify it (run 2026-12-14 with jest 29.7.0 and glob 14.0.7); jest 30 is a major upgrade of the TypeScript client test runner. Dev-only test tooling with patterns from jest config. Trigger: the TypeScript client moving to jest 30 (glob ^13 parents), then a root package.json glob 13 -> 14 override (the integration manifests' overrides do not reach this lockfile), or a glob 7.x fix."
 
 [[IgnoredVulns]]
-# filelock: ReadWriteLock SQLite reopens the lock database by name (planted symlink or journal); Dependabot #429, root uv.lock.
-id = "GHSA-v4x8-3wr5-3wq8"
-ignoreUntil = 2027-03-02
-reason = "category D, entered 2026-11-02 (Dependabot alert opened that day): fixed only in filelock 4.x, and litellm 1.106.6 (latest, checked 2026-11-02) still requires filelock<4.0, same cap as GHSA-69hj-f68j-2879; hindsight code imports no filelock (the direct requirement is a floor only), the users are litellm, huggingface-hub and torch on local cache paths. Trigger: a litellm release that allows filelock>=4.2.1."
+# orjson: loads() reuses a cached object key on a 64-bit hash match without comparing the key strings (OSV summary); root uv.lock, via hindsight-api-slim (the only dependent in this lock).
+id = "GHSA-8w9h-qcf8-jg86"
+ignoreUntil = 2026-12-24
+reason = "category C, entered 2026-12-14 (10-day interval, so the expiry forces a re-check for a fixed orjson): unfixed upstream, orjson 3.13.0 (latest, PyPI 2026-12-14) is affected and no fixed release exists; hindsight_api calls no orjson encoder (audit rows and the graph route moved to the stdlib encoder in this change; tests/test_no_orjson_encoder.py refuses an orjson dumps call), and its one orjson.loads call (engine/embeddings.py) parses bytes from the operator-configured TEI embeddings server, never a memoryview and never client input. litellm 1.106.12 uses orjson only under litellm/proxy, which hindsight does not run. Trigger: an orjson release that fixes it, then lock it and drop this entry."
 
 [[IgnoredVulns]]
-# filelock: Windows oplock on a soft lock marker holds acquire past its timeout; Dependabot #430, root uv.lock.
-id = "GHSA-567q-5qvw-pf92"
-ignoreUntil = 2027-03-02
-reason = "category D, entered 2026-11-02 (Dependabot alert opened that day): fixed only in filelock 4.x, and litellm 1.106.6 (latest, checked 2026-11-02) still requires filelock<4.0, same cap as GHSA-69hj-f68j-2879; hindsight code imports no filelock (the direct requirement is a floor only), the users are litellm, huggingface-hub and torch on local cache paths. Trigger: a litellm release that allows filelock>=4.2.1."
+# orjson: compact serializer heap buffer overflow on a list of strings followed by numbers (OSV summary); root uv.lock, via hindsight-api-slim (the only dependent in this lock).
+id = "GHSA-gxwc-9pfr-x84p"
+ignoreUntil = 2026-12-24
+reason = "category C, entered 2026-12-14 (10-day interval, so the expiry forces a re-check for a fixed orjson): unfixed upstream, orjson 3.13.0 (latest, PyPI 2026-12-14) is affected and no fixed release exists; hindsight_api calls no orjson encoder (audit rows and the graph route moved to the stdlib encoder in this change; tests/test_no_orjson_encoder.py refuses an orjson dumps call), and its one orjson.loads call (engine/embeddings.py) parses bytes from the operator-configured TEI embeddings server, never a memoryview and never client input. litellm 1.106.12 uses orjson only under litellm/proxy, which hindsight does not run. Trigger: an orjson release that fixes it, then lock it and drop this entry."
 
 [[IgnoredVulns]]
-# filelock: ReadWriteLock on Windows acts on SQLite side files placed by another local user; Dependabot #431, root uv.lock.
-id = "GHSA-9vhv-jxww-xfm5"
-ignoreUntil = 2027-03-02
-reason = "category D, entered 2026-11-02 (Dependabot alert opened that day): fixed only in filelock 4.x, and litellm 1.106.6 (latest, checked 2026-11-02) still requires filelock<4.0, same cap as GHSA-69hj-f68j-2879; hindsight code imports no filelock (the direct requirement is a floor only), the users are litellm, huggingface-hub and torch on local cache paths. Trigger: a litellm release that allows filelock>=4.2.1."
+# orjson: compact serializer out-of-bounds write on nested arrays (OSV summary); root uv.lock, via hindsight-api-slim (the only dependent in this lock).
+id = "GHSA-x24x-6cph-g679"
+ignoreUntil = 2026-12-24
+reason = "category C, entered 2026-12-14 (10-day interval, so the expiry forces a re-check for a fixed orjson): unfixed upstream, orjson 3.13.0 (latest, PyPI 2026-12-14) is affected and no fixed release exists; hindsight_api calls no orjson encoder (audit rows and the graph route moved to the stdlib encoder in this change; tests/test_no_orjson_encoder.py refuses an orjson dumps call), and its one orjson.loads call (engine/embeddings.py) parses bytes from the operator-configured TEI embeddings server, never a memoryview and never client input. litellm 1.106.12 uses orjson only under litellm/proxy, which hindsight does not run. Trigger: an orjson release that fixes it, then lock it and drop this entry."
 
 [[IgnoredVulns]]
-# filelock: SoftFileLock stale-lock break removes a live lock file on a reused inode; Dependabot #432, root uv.lock.
-id = "GHSA-fq56-3cx3-fjxp"
-ignoreUntil = 2027-03-02
-reason = "category D, entered 2026-11-02 (Dependabot alert opened that day): fixed only in filelock 4.x, and litellm 1.106.6 (latest, checked 2026-11-02) still requires filelock<4.0, same cap as GHSA-69hj-f68j-2879; hindsight code imports no filelock (the direct requirement is a floor only), the users are litellm, huggingface-hub and torch on local cache paths. Trigger: a litellm release that allows filelock>=4.2.1."
-
-[[IgnoredVulns]]
-# filelock: StrictSoftFileLock follows a symlink swapped in at <path>.filelock; Dependabot #433, root uv.lock.
-id = "GHSA-m462-7rxw-wvpg"
-ignoreUntil = 2027-03-02
-reason = "category D, entered 2026-11-02 (Dependabot alert opened that day): fixed only in filelock 4.x, and litellm 1.106.6 (latest, checked 2026-11-02) still requires filelock<4.0, same cap as GHSA-69hj-f68j-2879; hindsight code imports no filelock (the direct requirement is a floor only), the users are litellm, huggingface-hub and torch on local cache paths. Trigger: a litellm release that allows filelock>=4.2.1."
-
-[[IgnoredVulns]]
-# filelock: ReadWriteLock follows a symlink at the lock path into SQLite (fixed in 4.0.9); Dependabot #434, root uv.lock.
-id = "GHSA-j8f7-rjxc-mr56"
-ignoreUntil = 2027-03-02
-reason = "category D, entered 2026-11-02 (Dependabot alert opened that day): fixed only in filelock 4.x, and litellm 1.106.6 (latest, checked 2026-11-02) still requires filelock<4.0, same cap as GHSA-69hj-f68j-2879; hindsight code imports no filelock (the direct requirement is a floor only), the users are litellm, huggingface-hub and torch on local cache paths. Trigger: a litellm release that allows filelock>=4.0.9, the release that fixes this advisory."
-
-[[IgnoredVulns]]
-# filelock: symlink swap during the SoftFileLock writability check leaks path existence; Dependabot #435, root uv.lock.
-id = "GHSA-9j6q-wvj5-jgjg"
-ignoreUntil = 2027-03-02
-reason = "category D, entered 2026-11-02 (Dependabot alert opened that day): fixed only in filelock 4.x, and litellm 1.106.6 (latest, checked 2026-11-02) still requires filelock<4.0, same cap as GHSA-69hj-f68j-2879; hindsight code imports no filelock (the direct requirement is a floor only), the users are litellm, huggingface-hub and torch on local cache paths. Trigger: a litellm release that allows filelock>=4.2.1."
-
-[[IgnoredVulns]]
-# filelock: SoftFileLock removes a live holder's marker on a forged PID; Dependabot #436, root uv.lock.
-id = "GHSA-rfpc-qcw5-3pc4"
-ignoreUntil = 2027-03-02
-reason = "category D, entered 2026-11-02 (Dependabot alert opened that day): fixed only in filelock 4.x, and litellm 1.106.6 (latest, checked 2026-11-02) still requires filelock<4.0, same cap as GHSA-69hj-f68j-2879; hindsight code imports no filelock (the direct requirement is a floor only), the users are litellm, huggingface-hub and torch on local cache paths. Trigger: a litellm release that allows filelock>=4.2.1."
-
-[[IgnoredVulns]]
-# filelock: crafted ReadWriteLock database stalls every acquire; Dependabot #437, root uv.lock.
-id = "GHSA-cwqr-hh33-gh44"
-ignoreUntil = 2027-03-02
-reason = "category D, entered 2026-11-02 (Dependabot alert opened that day): fixed only in filelock 4.x, and litellm 1.106.6 (latest, checked 2026-11-02) still requires filelock<4.0, same cap as GHSA-69hj-f68j-2879; hindsight code imports no filelock (the direct requirement is a floor only), the users are litellm, huggingface-hub and torch on local cache paths. Trigger: a litellm release that allows filelock>=4.2.1."
-
-[[IgnoredVulns]]
-# filelock: StrictSoftFileLock and SoftReadWriteLock adopt a protocol directory another user created; Dependabot #438, root uv.lock.
-id = "GHSA-9c4x-gm8v-wgc4"
-ignoreUntil = 2027-03-02
-reason = "category D, entered 2026-11-02 (Dependabot alert opened that day): fixed only in filelock 4.x, and litellm 1.106.6 (latest, checked 2026-11-02) still requires filelock<4.0, same cap as GHSA-69hj-f68j-2879; hindsight code imports no filelock (the direct requirement is a floor only), the users are litellm, huggingface-hub and torch on local cache paths. Trigger: a litellm release that allows filelock>=4.2.1."
-
-[[IgnoredVulns]]
-# filelock: StrictSoftFileLock creates claim directories without the lock mode; Dependabot #439, root uv.lock.
-id = "GHSA-6627-m3xw-93mp"
-ignoreUntil = 2027-03-02
-reason = "category D, entered 2026-11-02 (Dependabot alert opened that day): fixed only in filelock 4.x, and litellm 1.106.6 (latest, checked 2026-11-02) still requires filelock<4.0, same cap as GHSA-69hj-f68j-2879; hindsight code imports no filelock (the direct requirement is a floor only), the users are litellm, huggingface-hub and torch on local cache paths. Trigger: a litellm release that allows filelock>=4.2.1."
+# orjson: loads() reads through a released memoryview (OSV summary); root uv.lock, via hindsight-api-slim (the only dependent in this lock).
+id = "GHSA-xx49-6mph-j9xm"
+ignoreUntil = 2026-12-24
+reason = "category C, entered 2026-12-14 (10-day interval, so the expiry forces a re-check for a fixed orjson): unfixed upstream, orjson 3.13.0 (latest, PyPI 2026-12-14) is affected and no fixed release exists; hindsight_api calls no orjson encoder (audit rows and the graph route moved to the stdlib encoder in this change; tests/test_no_orjson_encoder.py refuses an orjson dumps call), and its one orjson.loads call (engine/embeddings.py) parses bytes from the operator-configured TEI embeddings server, never a memoryview and never client input. litellm 1.106.12 uses orjson only under litellm/proxy, which hindsight does not run. Trigger: an orjson release that fixes it, then lock it and drop this entry."

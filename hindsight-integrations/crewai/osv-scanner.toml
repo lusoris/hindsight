@@ -29,3 +29,21 @@ reason = "category D, entered 2026-11-02: no patched chromadb release exists on 
 id = "GHSA-xph7-9rjv-w5fr"
 ignoreUntil = 2027-03-02
 reason = "category D, entered 2026-11-02: no patched chromadb release exists on PyPI (latest 1.5.9 is affected, last_affected 1.5.9); crewai 1.6.1 also caps chromadb to ~=1.1.0; pulled as crewai default storage dependency; hindsight-crewai code does not import or call chromadb (custom storage routes memories to Hindsight API). Trigger: a patched chromadb release, or crewai dropping or upgrading chromadb."
+
+[[IgnoredVulns]]
+# orjson: loads() reuses a cached object key on a 64-bit hash match without comparing the key strings (OSV summary); hindsight-integrations/crewai/uv.lock, via crewai -> chromadb.
+id = "GHSA-8w9h-qcf8-jg86"
+ignoreUntil = 2026-12-24
+reason = "category C, entered 2026-12-14 (10-day interval, so the expiry forces a re-check for a fixed orjson): unfixed upstream, orjson 3.13.0 (latest, PyPI 2026-12-14) is affected and no fixed release exists; the integration code calls no orjson function (grep); orjson arrives only through crewai -> chromadb, and chromadb 1.1.1 encodes with it only in its HTTP clients (api/fastapi.py, api/async_fastapi.py) and its server; crewai 1.6.1 opens only the local PersistentClient (rag/chromadb/factory.py). A user who points chromadb at a server is exposed until orjson is fixed. Trigger: an orjson release that fixes it, then lock it and drop this entry."
+
+[[IgnoredVulns]]
+# orjson: compact serializer out-of-bounds write on nested arrays (OSV summary); hindsight-integrations/crewai/uv.lock, via crewai -> chromadb.
+id = "GHSA-x24x-6cph-g679"
+ignoreUntil = 2026-12-24
+reason = "category C, entered 2026-12-14 (10-day interval, so the expiry forces a re-check for a fixed orjson): unfixed upstream, orjson 3.13.0 (latest, PyPI 2026-12-14) is affected and no fixed release exists; the integration code calls no orjson function (grep); orjson arrives only through crewai -> chromadb, and chromadb 1.1.1 encodes with it only in its HTTP clients (api/fastapi.py, api/async_fastapi.py) and its server; crewai 1.6.1 opens only the local PersistentClient (rag/chromadb/factory.py). A user who points chromadb at a server is exposed until orjson is fixed. Trigger: an orjson release that fixes it, then lock it and drop this entry."
+
+[[IgnoredVulns]]
+# orjson: loads() reads through a released memoryview (OSV summary); hindsight-integrations/crewai/uv.lock, via crewai -> chromadb.
+id = "GHSA-xx49-6mph-j9xm"
+ignoreUntil = 2026-12-24
+reason = "category C, entered 2026-12-14 (10-day interval, so the expiry forces a re-check for a fixed orjson): unfixed upstream, orjson 3.13.0 (latest, PyPI 2026-12-14) is affected and no fixed release exists; the integration code calls no orjson function (grep); orjson arrives only through crewai -> chromadb, and chromadb 1.1.1 encodes with it only in its HTTP clients (api/fastapi.py, api/async_fastapi.py) and its server; crewai 1.6.1 opens only the local PersistentClient (rag/chromadb/factory.py). A user who points chromadb at a server is exposed until orjson is fixed. Trigger: an orjson release that fixes it, then lock it and drop this entry."

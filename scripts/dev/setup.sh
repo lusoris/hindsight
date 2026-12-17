@@ -118,6 +118,14 @@ ensure_node() {
     SUMMARY+=("node: installed ($(node --version))")
 }
 
+# The docs build loads an ES module with require(), which Node does by default from 20.19 and from 22.12. Ask node
+# itself, and stop before the long steps. Upgrading is left to the user: the installer above may not own this node.
+check_docs_node() {
+    node -e 'process.exit(process.features.require_module ? 0 : 1)' && return
+    warn "--with-docs needs Node 20.19+ or 22.12+, found $(node --version) at $(command -v node) — upgrade it or drop --with-docs"
+    exit 1
+}
+
 ensure_rust() {
     step "Rust + cargo (for hindsight-cli)"
     [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
@@ -310,6 +318,7 @@ printf '\033[1mHindsight dev setup\033[0m  (root: %s)\n' "$ROOT_DIR"
 
 ensure_uv
 ensure_node
+[ "$WITH_DOCS" = true ] && [ "$SKIP_BUILD" = false ] && check_docs_node
 ensure_rust
 ensure_env_file
 setup_git_hooks

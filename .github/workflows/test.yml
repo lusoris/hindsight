@@ -1478,7 +1478,9 @@ jobs:
         echo "HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID=$PROJECT_ID" >> "$GITHUB_ENV"
 
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      with:
+        toolchain: stable
 
     - name: Cache cargo
       uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
@@ -2999,8 +3001,9 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
       with:
+        toolchain: stable
         targets: aarch64-unknown-linux-gnu
 
     - name: Cache cargo
@@ -3057,7 +3060,9 @@ jobs:
         python-version-file: ".python-version"
 
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      with:
+        toolchain: stable
 
     - name: Cache cargo
       uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
@@ -4830,7 +4835,9 @@ jobs:
     # routes to WSL which isn't provisioned). Build the CLI from source and
     # drop it into ~/.local/bin where find_cli_binary() looks first.
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      with:
+        toolchain: stable
 
     - name: Cache cargo build
       uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
@@ -5129,7 +5136,9 @@ jobs:
 
     - name: Install Rust
       if: matrix.language == 'cli'
-      uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      with:
+        toolchain: stable
 
     - name: Cache cargo
       if: matrix.language == 'cli'
@@ -5416,7 +5425,9 @@ jobs:
         cache-dependency-path: package-lock.json
 
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      with:
+        toolchain: stable
 
     - name: Cache cargo
       uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
