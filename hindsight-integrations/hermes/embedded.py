@@ -13,6 +13,7 @@ import subprocess
 import sys
 import sysconfig
 import time
+import urllib.request
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -317,6 +318,22 @@ def _keep_profile_database(manager: Any, profile: str) -> None:
     )
 
 
+# hindsight-embed's own HEALTH_PROBE_TIMEOUT default; is_running uses its 2 s liveness budget.
+_REUSE_PROBE_TIMEOUT = 10.0
+
+
+def _daemon_answers(url: str) -> bool:
+    """Whether a daemon answers ``/health`` at *url* within the long probe budget. Starts nothing.
+
+    Proxies are off: a proxy from the environment must not answer for a local daemon."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"{url}/health", timeout=_REUSE_PROBE_TIMEOUT) as response:
+            return response.status == 200
+    except (OSError, ValueError):
+        return False
+
+
 def _start_daemon(config: dict[str, str], profile: str) -> str:
     """Start (or reuse) the out-of-process daemon for *profile* and return its base URL.
 
@@ -340,9 +357,9 @@ def _start_daemon(config: dict[str, str], profile: str) -> str:
         try:
             _keep_profile_database(manager, profile)
         except OSError:
-            # is_running is a short probe that can miss a busy daemon. If a second look finds it, reuse it as it
-            # is and skip ensure_running: nothing boots here, so nothing reads the unpinned env. Else fail closed.
-            if not manager.is_running(profile):
+            # is_running is a short probe that can miss a busy daemon. If a longer one finds it, reuse it as it is
+            # and skip ensure_running: nothing boots here, so nothing reads the unpinned env. Else fail closed.
+            if not _daemon_answers(manager.get_url(profile)):
                 raise
             logger.warning("Profile %r env could not be updated; reusing its running daemon unchanged.", profile)
             return manager.get_url(profile)

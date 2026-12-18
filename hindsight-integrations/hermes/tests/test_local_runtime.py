@@ -7,10 +7,14 @@ otel-semconv>=0.65b0 against mistralai's <0.61 — so the daemon runs as a separ
 this venv keeps only a client plus the daemon manager.
 """
 
+import contextlib
+import http.server
 import json
 import os
+import socket
 import sys
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -381,7 +385,7 @@ def _run_start(monkeypatch, path, *, running=False):
         get_database_url=lambda profile: "pg0://hindsight-embed-" + profile.replace(".", "-"),
         is_running=lambda profile: running,
         ensure_running=lambda config, profile: seen.append(path.read_text(encoding="utf-8")) or True,
-        get_url=lambda profile: "http://127.0.0.1:54321",
+        get_url=lambda profile: _closed_url(),
     )
     monkeypatch.setitem(sys.modules, "hindsight_embed", SimpleNamespace(get_embed_manager=lambda: manager))
     monkeypatch.setattr(embedded, "_embed_scrubs_parent_env", lambda: True)
@@ -534,28 +538,68 @@ def test_a_profile_rewrite_during_the_pin_is_not_lost(monkeypatch, hermes_env):
     assert env["HINDSIGHT_API_PORT"] == "9100"
 
 
-def test_a_busy_daemon_the_short_probe_missed_is_reused_when_the_pin_cannot_be_written(monkeypatch, hermes_env):
-    """is_running is a short probe: when the write fails, a second look that finds the daemon reuses it as it
-    is and starts nothing; only a daemon that is really absent keeps the failure fatal."""
+def _closed_url() -> str:
+    """A local URL where nothing listens: the port was bound and released."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    return f"http://127.0.0.1:{port}"
+
+
+@contextlib.contextmanager
+def _health_server(delay: float = 0.0):
+    """A local daemon stand-in that answers /health with 200 after *delay* seconds."""
+
+    class Health(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            time.sleep(delay)
+            self.send_response(200 if self.path == "/health" else 404)
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Health)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("answers", [True, False])
+def test_a_daemon_the_short_probe_missed_is_reused_only_when_it_answers_a_longer_probe(
+    monkeypatch, hermes_env, answers
+):
+    """is_running is a 2 s probe: when the pin cannot be written, a daemon that answers the longer, non-starting
+    health probe is reused as it is and nothing starts; a daemon that does not answer keeps the failure fatal."""
     monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", _OTHER_URL)
+    monkeypatch.setenv("HTTP_PROXY", _closed_url())  # a proxy must not answer for the local daemon
     path = _profile_with_database(hermes_env, "HINDSIGHT_API_PORT=9100\n")
-    probes = iter([False, True])
     started = []
-    manager = SimpleNamespace(
-        get_database_url=_PIN_MANAGER.get_database_url,
-        is_running=lambda profile: next(probes),
-        ensure_running=lambda config, profile: started.append(profile) or True,
-        get_url=lambda profile: "http://127.0.0.1:54321",
-    )
-    monkeypatch.setitem(sys.modules, "hindsight_embed", SimpleNamespace(get_embed_manager=lambda: manager))
-    monkeypatch.setattr(embedded, "_embed_scrubs_parent_env", lambda: True)
 
     def refuse(*_args):
         raise PermissionError("read-only")
 
     monkeypatch.setattr(embedded.os, "replace", refuse)
+    monkeypatch.setattr(embedded, "_embed_scrubs_parent_env", lambda: True)
+    with _health_server(delay=0.3) as live:
+        url = live if answers else _closed_url()
+        manager = SimpleNamespace(
+            get_database_url=_PIN_MANAGER.get_database_url,
+            is_running=lambda profile: False,  # every short probe misses
+            ensure_running=lambda config, profile: started.append(profile) or True,
+            get_url=lambda profile: url,
+        )
+        monkeypatch.setitem(sys.modules, "hindsight_embed", SimpleNamespace(get_embed_manager=lambda: manager))
+        if answers:
+            assert embedded._start_daemon({}, "my.team") == url
+        else:
+            with pytest.raises(PermissionError):
+                embedded._start_daemon({}, "my.team")
 
-    assert embedded._start_daemon({}, "my.team") == "http://127.0.0.1:54321"
     assert started == []
     assert path.read_text(encoding="utf-8") == "HINDSIGHT_API_PORT=9100\n"
 
