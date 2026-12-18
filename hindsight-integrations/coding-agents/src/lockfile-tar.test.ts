@@ -5,27 +5,15 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-interface PackOptions {
-  Arborist: unknown;
-  cache: string;
-}
-
 interface Fetched {
   integrity: string;
 }
 
-type Fetch = (...args: [string, string, PackOptions]) => Promise<Fetched>;
-
-interface Pacote {
-  tarball: { file: Fetch };
-  extract: Fetch;
-  manifest(...args: [string, PackOptions]): Promise<{ name: string; version: string }>;
-}
-
-// Both are transitive, CommonJS and ship no types.
+// Both are transitive, CommonJS and ship no types; require() hands them back
+// untyped, and the test annotates only the values it checks.
 const require = createRequire(import.meta.url);
 const Arborist: unknown = require("@npmcli/arborist");
-const pacote = require("pacote") as Pacote;
+const pacote = require("pacote");
 
 const FIXTURE = fileURLToPath(new URL("./__fixtures__/tar-probe", import.meta.url));
 
@@ -46,11 +34,12 @@ describe("locked tar", () => {
     const tarball = join(dir, "package.tgz");
     const target = join(dir, "target");
 
-    const packed = await pacote.tarball.file(`file:${FIXTURE}`, tarball, options);
-    const extracted = await pacote.extract(`file:${tarball}`, target, options);
+    const packed: Fetched = await pacote.tarball.file(`file:${FIXTURE}`, tarball, options);
+    const extracted: Fetched = await pacote.extract(`file:${tarball}`, target, options);
 
     expect(extracted.integrity).toBe(packed.integrity);
-    expect(await pacote.manifest(`file:${target}`, options)).toMatchObject({
+    const manifest: unknown = await pacote.manifest(`file:${target}`, options);
+    expect(manifest).toMatchObject({
       name: "tar-probe",
       version: "1.0.0",
     });
