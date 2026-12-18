@@ -584,3 +584,54 @@ def test_a_rewrite_keeps_a_saved_key_it_fell_back_to_as_written(hermes_env):
     assert key_line in path.read_text(encoding="utf-8")
     assert embedded._load_simple_env(path)["HINDSIGHT_API_LLM_MODEL"] == "gpt"
     assert embedded._profile_env_drifted(config) is False
+
+
+@pytest.mark.parametrize("running", [True, False])
+def test_an_unreadable_profile_env_reuses_a_running_daemon_and_never_launches_unpinned(
+    monkeypatch, hermes_env, tmp_path, running
+):
+    """Whether to pin is unknown when the profile env cannot be read. A daemon that answers is reused as before
+    the pin existed; with none running the error stands, so nothing starts on the inherited database."""
+    _profile_with_database(tmp_path, f"{embedded._API_DATABASE_URL}={_OTHER_URL}\n")
+    real_read_text = Path.read_text
+
+    def unreadable(self, *args, **kwargs):
+        if self.name == "my.team.env":
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", unreadable)
+
+    def must_not_launch(config, profile):
+        raise AssertionError("a daemon was launched without knowing the pin")
+
+    if running:
+        assert _start(monkeypatch, running=True, ensure_running=must_not_launch) is None
+    else:
+        with pytest.raises(PermissionError):
+            _start(monkeypatch, running=False, ensure_running=must_not_launch)
+
+
+def test_a_rewrite_compares_and_keeps_values_from_one_read(monkeypatch, hermes_env):
+    """A configured key must win over an editor's save that lands between two reads of the profile env: compare
+    and keep values from the same snapshot."""
+    path = _profile_env("HINDSIGHT_API_LLM_API_KEY=new-key\nHINDSIGHT_API_LLM_MODEL=old-model\n")
+    config = {"profile": "hermes", "llm_provider": "openai", "llm_model": "gpt", "llm_api_key": "new-key"}
+    real_read_text = Path.read_text
+    reads = []
+
+    def editor_saves_after_the_first_read(self, *args, **kwargs):
+        text = real_read_text(self, *args, **kwargs)
+        if self == path:
+            reads.append(text)
+            if len(reads) == 1:
+                self.write_text(
+                    "HINDSIGHT_API_LLM_API_KEY=other-key\nHINDSIGHT_API_LLM_MODEL=old-model\n", encoding="utf-8"
+                )
+        return text
+
+    monkeypatch.setattr(Path, "read_text", editor_saves_after_the_first_read)
+    embedded._materialize_embedded_profile_env(config)
+    monkeypatch.setattr(Path, "read_text", real_read_text)
+
+    assert embedded._load_simple_env(path)["HINDSIGHT_API_LLM_API_KEY"] == "new-key"

@@ -49,7 +49,8 @@ CUDA wheels torch pulls there) that cloud-mode users would pay for nothing.
 `_new_embedded_client` therefore composes what the old `hindsight.HindsightEmbedded` wrapper composed
 internally — `hindsight_embed.get_embed_manager()` plus `hindsight_client.Hindsight` — instead of
 importing it. **Existing embedded users keep everything**: the profile decides the daemon, so the
-database (`~/.pg0/instances/hindsight-embed-<profile>/`) and the profile env
+database (`~/.pg0/instances/hindsight-embed-<name>/`, where `<name>` is the profile name with every
+character other than an ASCII letter, digit, `_` or `-` replaced by `-`) and the profile env
 (`~/.hindsight/profiles/<profile>.env`) are the same files, read the same way. No migration step, no
 re-setup.
 
@@ -63,8 +64,11 @@ to `HINDSIGHT_API_DATABASE_URL`. To keep the profile on its own database everywh
 `~/.hindsight/profiles/<profile>.env`:
 
 ```bash
-HINDSIGHT_EMBED_API_DATABASE_URL=pg0://hindsight-embed-<profile>
+HINDSIGHT_EMBED_API_DATABASE_URL=pg0://hindsight-embed-<name>
 ```
+
+`<name>` is the sanitised profile name above: profile `my.team` uses `pg0://hindsight-embed-my-team`. The
+warning prints the exact line for the profile.
 
 To use the other database instead, put its URL in that line and stop the daemon. A profile without a
 database of its own uses `HINDSIGHT_API_DATABASE_URL` directly.

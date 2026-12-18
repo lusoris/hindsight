@@ -296,7 +296,15 @@ def _start_daemon(config: dict[str, str], profile: str) -> str:
     from hindsight_embed import get_embed_manager
 
     manager = get_embed_manager()
-    config = _pin_profile_database(manager, config, profile)
+    try:
+        config = _pin_profile_database(manager, config, profile)
+    except OSError:
+        # The profile env cannot be read (say, mode 000), so whether to pin is unknown. A daemon that answers is
+        # reused, as it was before the pin existed; one is never launched unpinned, so with none running the
+        # error stands.
+        if manager.is_running(profile):
+            return manager.get_url(profile)
+        raise
     if _embed_scrubs_parent_env():
         started = manager.ensure_running(config, profile)
     else:
@@ -346,10 +354,15 @@ def _load_simple_env(path, *, unquote: bool = True) -> dict[str, str]:
             continue
         key, value = line.split("=", 1)
         value = value.strip()
-        if unquote and len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-            value = value[1:-1]
-        env[key.strip()] = value
+        env[key.strip()] = _unquote_env_value(value) if unquote else value
     return env
+
+
+def _unquote_env_value(value: str) -> str:
+    """Drop one pair of matching surrounding quotes, as ``parse_env_file`` does."""
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    return value
 
 
 def _embedded_profile_env_path(config: dict[str, Any]) -> Path:
@@ -497,11 +510,12 @@ def _materialize_embedded_profile_env(config: dict[str, Any], *, llm_api_key: st
     # _PLUGIN_PROFILE_ENV_KEYS), and owned keys whose value did not change (a saved LLM key the build fell back
     # to). The daemon unquotes on read, so writing the decoded value would strip one more layer of quotes from
     # a value that itself starts and ends with one, on every rewrite.
-    decoded = _load_simple_env(profile_env)
+    # One read: a second one could see an editor's save, which would then make a configured value look unchanged
+    # and be replaced by the saved one.
     for key, value in _load_simple_env(profile_env, unquote=False).items():
         if key not in _PLUGIN_PROFILE_ENV_KEYS:
             env_values.setdefault(key, value)
-        elif env_values.get(key) == decoded.get(key):
+        elif env_values.get(key) == _unquote_env_value(value):
             env_values[key] = value
     content = "".join(f"{key}={value}\n" for key, value in env_values.items())
     try:
