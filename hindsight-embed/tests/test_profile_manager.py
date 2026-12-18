@@ -72,6 +72,41 @@ class TestProfileManager:
         finally:
             os.umask(old_umask)
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+    def test_rewrite_keeps_a_symlinked_profile_and_updates_its_target(
+        self, profile_manager, temp_hindsight_dir, tmp_path
+    ):
+        """A profile .env kept elsewhere (a dotfiles repository) and linked in stays a link:
+        the rewrite lands at the target, so later edits there still reach the profile."""
+        profiles = temp_hindsight_dir / "profiles"
+        profiles.mkdir(exist_ok=True)
+        target = tmp_path / "dotfiles" / "hermes.env"
+        target.parent.mkdir()
+        target.write_text("HINDSIGHT_API_LLM_PROVIDER=openai\n", encoding="utf-8")
+        link = profiles / "hermes.env"
+        link.symlink_to(target)
+
+        profile_manager.create_profile("hermes", {"HINDSIGHT_API_LLM_MODEL": "gpt"})
+
+        assert link.is_symlink() and link.resolve() == target.resolve()
+        assert parse_env_file(target)["HINDSIGHT_API_LLM_MODEL"] == "gpt"
+        assert not list(target.parent.glob("*.tmp")) and not list(profiles.glob("*.tmp"))
+        if sys.platform != "win32":
+            assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+    def test_rewrite_through_a_dangling_link_creates_the_target(self, profile_manager, temp_hindsight_dir, tmp_path):
+        profiles = temp_hindsight_dir / "profiles"
+        profiles.mkdir(exist_ok=True)
+        target = tmp_path / "dotfiles" / "fresh.env"
+        target.parent.mkdir()
+        (profiles / "fresh.env").symlink_to(target)
+
+        profile_manager.create_profile("fresh", {"HINDSIGHT_API_LLM_MODEL": "gpt"})
+
+        assert (profiles / "fresh.env").is_symlink()
+        assert parse_env_file(target)["HINDSIGHT_API_LLM_MODEL"] == "gpt"
+
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
     def test_write_private_file_tightens_existing_file(self, tmp_path):
         """An existing world-readable file is narrowed to 0600 before the secret lands (#7053)."""

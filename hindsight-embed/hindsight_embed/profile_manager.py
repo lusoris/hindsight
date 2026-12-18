@@ -484,11 +484,17 @@ class ProfileManager:
         # On Windows the swap is refused while another process has the .env open;
         # replace_file waits that out, and if it still fails the old file stays
         # intact, so drop the temp file and let it raise.
-        temp_path = config_path.with_name(f"{config_path.name}.{os.getpid()}.tmp")
+        # A profile .env that is a symlink (kept in a dotfiles repository, say) is
+        # rewritten at its target: swapping the temp file in at the link itself would
+        # replace the link with a regular file, and later edits to the target would no
+        # longer reach the profile. Writing through the link is what the earlier
+        # in-place write_text did.
+        target_path = config_path.resolve() if config_path.is_symlink() else config_path
+        temp_path = target_path.with_name(f"{target_path.name}.{os.getpid()}.tmp")
         try:
             # The swap keeps the temp file's mode, so the profile ends up 0600 (#7053).
             write_private_file(temp_path, render_config(config))
-            replace_file(temp_path, config_path)
+            replace_file(temp_path, target_path)
         except OSError:
             temp_path.unlink(missing_ok=True)
             raise

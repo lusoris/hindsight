@@ -2,7 +2,10 @@
 
 from pathlib import Path
 
-from hindsight_embed.env_template import load_template, render_config
+import pytest
+
+from hindsight_embed.env_template import _render_minimal, load_template, render_config
+from hindsight_embed.profile_manager import parse_env_file
 
 
 def _active_keys(text: str) -> dict[str, str]:
@@ -108,3 +111,26 @@ def test_bundled_template_matches_repo_root():
     assert bundled == repo_root_example.read_text(encoding="utf-8"), (
         "hindsight_embed/env.example is out of sync with the repo-root .env.example — re-copy it."
     )
+
+
+_QUOTE_CASES = ["'abc'", '"abc"', "''", "'", "a'b", "'a\"", "plain", ""]
+
+
+@pytest.mark.parametrize("value", _QUOTE_CASES)
+@pytest.mark.parametrize(
+    "render",
+    [
+        # The active template line is replaced in place; the other key is appended.
+        lambda values: render_config(values, "HINDSIGHT_API_LLM_API_KEY=\n"),
+        _render_minimal,
+    ],
+    ids=["template", "minimal"],
+)
+def test_values_read_back_unchanged(tmp_path, render, value):
+    """parse_env_file drops one pair of matching quotes, as dotenv does, so a value that
+    starts and ends with the same quote must be written with one more pair, or every
+    rewrite of the profile strips a layer from it."""
+    values = {"HINDSIGHT_API_LLM_API_KEY": value, "HINDSIGHT_API_TENANT_API_KEY": value}
+    path = tmp_path / "profile.env"
+    path.write_text(render(values), encoding="utf-8")
+    assert parse_env_file(path) == values
