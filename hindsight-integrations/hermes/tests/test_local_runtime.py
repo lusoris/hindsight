@@ -51,9 +51,13 @@ def test_an_unrelated_import_failure_gets_no_install_hint(monkeypatch):
     assert embedded._local_runtime_hint(status.reason) == ""
 
 
-def _fake_embed_module(monkeypatch, *, running=True, url="http://127.0.0.1:54321", scrubs=True):
+def _fake_embed_module(monkeypatch, hermes_env, *, running=True, url="http://127.0.0.1:54321", scrubs=True):
     """Stand in for hindsight_embed. *scrubs* says whether the installed release drops our
-    PYTHONPATH from the daemon child itself (the release after 0.10.2 does)."""
+    PYTHONPATH from the daemon child itself (the release after 0.10.2 does).
+
+    *hermes_env* is required: a start with no daemon running runs the database pin, which reads HOME
+    and HINDSIGHT_* variables, so a caller must never reach it with the developer's own."""
+    assert os.environ["HOME"] == str(hermes_env), "use the hermes_env fixture with this fake"
     calls = {}
 
     class _Manager:
@@ -88,7 +92,7 @@ def _fake_embed_module(monkeypatch, *, running=True, url="http://127.0.0.1:54321
 
 
 def test_starting_the_daemon_passes_the_config_through_and_returns_its_url(monkeypatch, hermes_env):
-    calls = _fake_embed_module(monkeypatch)
+    calls = _fake_embed_module(monkeypatch, hermes_env)
     config = {"HINDSIGHT_API_LLM_PROVIDER": "ollama", "HINDSIGHT_API_LLM_MODEL": "gemma3:12b"}
 
     url = embedded._start_daemon(config, "hermes")
@@ -99,13 +103,13 @@ def test_starting_the_daemon_passes_the_config_through_and_returns_its_url(monke
 
 
 def test_a_daemon_that_will_not_start_raises_naming_the_profile(monkeypatch, hermes_env):
-    _fake_embed_module(monkeypatch, running=False)
+    _fake_embed_module(monkeypatch, hermes_env, running=False)
     with pytest.raises(RuntimeError, match="hermes"):
         embedded._start_daemon({}, "hermes")
 
 
 def test_daemon_status_and_stop_never_raise(monkeypatch, hermes_env):
-    calls = _fake_embed_module(monkeypatch)
+    calls = _fake_embed_module(monkeypatch, hermes_env)
     assert embedded._daemon_is_running("hermes") is True
     assert embedded._stop_daemon("hermes") is True
     assert calls["stop"] == "hermes"
@@ -187,11 +191,11 @@ def test_the_start_worker_reconciles_the_profile_env_before_the_daemon_boots(mon
     assert order == ["rewrote env", "stopped daemon", "built client"]
 
 
-def test_an_old_embed_starts_the_daemon_from_a_child_without_our_pythonpath(monkeypatch):
+def test_an_old_embed_starts_the_daemon_from_a_child_without_our_pythonpath(monkeypatch, hermes_env):
     """hindsight-embed <= 0.10.2 copies os.environ into the daemon, so Hermes' PYTHONPATH (its own
     3.14 generation) reaches a server that uvx may run on another Python — which then imports
     Hermes' pydantic and dies. Start it from a child that drops those variables before the spawn."""
-    calls = _fake_embed_module(monkeypatch, running=False, scrubs=False)
+    calls = _fake_embed_module(monkeypatch, hermes_env, running=False, scrubs=False)
     monkeypatch.setenv("PYTHONPATH", "/hermes/venv/lib/python3.14/site-packages")
     monkeypatch.setenv("PATH", "/usr/bin")
     monkeypatch.setattr(embedded, "_managed_uvx_dir", lambda path: None)
@@ -265,8 +269,8 @@ def test_a_keyless_openai_compatible_server_gets_a_placeholder_key():
     assert embedded._build_embedded_profile_env(config, llm_api_key="sk-1")["HINDSIGHT_API_LLM_API_KEY"] == "sk-1"
 
 
-def test_a_new_embed_is_left_to_scrub_the_env_itself(monkeypatch):
-    calls = _fake_embed_module(monkeypatch, scrubs=True)
+def test_a_new_embed_is_left_to_scrub_the_env_itself(monkeypatch, hermes_env):
+    calls = _fake_embed_module(monkeypatch, hermes_env, scrubs=True)
     monkeypatch.setattr(
         embedded.subprocess, "run", lambda *a, **k: pytest.fail("must not spawn a helper when embed scrubs")
     )
@@ -275,8 +279,8 @@ def test_a_new_embed_is_left_to_scrub_the_env_itself(monkeypatch):
     assert calls["ensure_running"] == ({}, "hermes")
 
 
-def test_a_running_daemon_is_reused_instead_of_respawning_the_helper(monkeypatch):
-    _fake_embed_module(monkeypatch, running=True, scrubs=False)
+def test_a_running_daemon_is_reused_instead_of_respawning_the_helper(monkeypatch, hermes_env):
+    _fake_embed_module(monkeypatch, hermes_env, running=True, scrubs=False)
     monkeypatch.setattr(
         embedded.subprocess, "run", lambda *a, **k: pytest.fail("must not spawn a helper for a live daemon")
     )
@@ -284,8 +288,8 @@ def test_a_running_daemon_is_reused_instead_of_respawning_the_helper(monkeypatch
     assert embedded._start_daemon({}, "hermes") == "http://127.0.0.1:54321"
 
 
-def test_a_failing_helper_raises_naming_the_profile(monkeypatch):
-    _fake_embed_module(monkeypatch, running=False, scrubs=False)
+def test_a_failing_helper_raises_naming_the_profile(monkeypatch, hermes_env):
+    _fake_embed_module(monkeypatch, hermes_env, running=False, scrubs=False)
     monkeypatch.setattr(
         embedded.subprocess,
         "run",
@@ -381,7 +385,7 @@ def _run_start(monkeypatch, path, *, running=False):
     monkeypatch.setitem(sys.modules, "hindsight_embed", SimpleNamespace(get_embed_manager=lambda: manager))
     monkeypatch.setattr(embedded, "_embed_scrubs_parent_env", lambda: True)
     embedded._start_daemon({}, "my.team")
-    return seen[0] if seen else path.read_text(encoding="utf-8")
+    return seen[0]
 
 
 _OWN_DATABASE = "HINDSIGHT_EMBED_API_DATABASE_URL=pg0://hindsight-embed-my-team\n"
