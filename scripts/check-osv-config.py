@@ -14,6 +14,15 @@ requires:
 - a lockfile next to it, since osv-scanner applies the file only to lockfiles in
   its own directory (the gate passes no --config).
 
+With --osv-api it also fetches each excepted advisory from the OSV API and, when
+the advisory names a fixed version, requires the entry's "Trigger:" to name one
+of them: the trigger is what ends the exception, so it must be the first release
+that fixes this advisory, not an unrelated higher version that keeps the entry
+alive after a fix is usable. An id OSV does not serve (an unreviewed GitHub
+advisory) is listed as unchecked; any other API failure fails the check. CI runs
+it (scripts/check-osv-config.sh with CHECK_OSV_API=1); local hooks do not, as
+they run offline.
+
 With --changed it instead reads the paths a pull request changes from stdin,
 one per line, and fails when any of them is an exception file or part of this
 gate, unless OSV_EXCEPTION_APPROVED=1. The osv-exception-approval workflow sets
@@ -25,7 +34,7 @@ pull request code, so the pull request cannot change the copy that judges it.
 
 scripts/check-osv-config.sh builds the file lists from git.
 
-usage: check-osv-config.py FILE...
+usage: check-osv-config.py [--osv-api] FILE...
        git diff --name-only BASE HEAD | check-osv-config.py --changed
 """
 
@@ -33,9 +42,13 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import json
 import os
 import re
 import sys
+import urllib.error
+import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 
 # isort: split
@@ -109,10 +122,70 @@ def check_file(path: Path) -> list[str]:
     return errors
 
 
+OSV_VULN_URL = "https://api.osv.dev/v1/vulns/{}"
+# Fetches one OSV record by id; None when OSV does not serve that id.
+Fetch = Callable[[str], "dict | None"]
+
+
+def fetch_osv(vid: str) -> dict | None:
+    try:
+        with urllib.request.urlopen(OSV_VULN_URL.format(vid), timeout=30) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise
+
+
+def fixed_versions(record: dict) -> set[str]:
+    """Every version an ECOSYSTEM or SEMVER range of the advisory names as fixed."""
+    return {
+        event["fixed"]
+        for affected in record.get("affected", [])
+        for rng in affected.get("ranges", [])
+        if rng.get("type") in ("ECOSYSTEM", "SEMVER")
+        for event in rng.get("events", [])
+        if "fixed" in event
+    }
+
+
+def names_version(text: str, version: str) -> bool:
+    """Whether *text* names *version* itself, not a longer one it is a prefix or part of."""
+    return re.search(rf"(?<![\w.]){re.escape(version)}(?![\w-]|\.\d)", text) is not None
+
+
+def check_triggers(path: Path, fetch: Fetch, unchecked: list[str]) -> list[str]:
+    errors: list[str] = []
+    try:
+        data = tomllib.loads(path.read_text())
+    except tomllib.TOMLDecodeError:
+        return errors  # check_file reports it
+    for n, entry in enumerate(data.get("IgnoredVulns", []), start=1):
+        vid = entry.get("id")
+        if not vid:
+            continue
+        record = fetch(vid)
+        if record is None:
+            unchecked.append(f"{path}: {vid}")
+            continue
+        fixed = fixed_versions(record)
+        if not fixed:
+            continue
+        reason = str(entry.get("reason", ""))
+        trigger = reason.split("Trigger:", 1)[1] if "Trigger:" in reason else ""
+        if not any(names_version(trigger, version) for version in fixed):
+            errors.append(
+                f"{path}: IgnoredVulns #{n} {vid}: the trigger names none of the fixed versions "
+                f"{', '.join(sorted(fixed))}; name the first release that fixes this advisory"
+            )
+    return errors
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("files", nargs="*", type=Path)
     parser.add_argument("--changed", action="store_true", help="gate paths read from stdin")
+    parser.add_argument("--osv-api", action="store_true", help="check each trigger against OSV's fixed versions")
     args = parser.parse_args()
     configs: list[Path] = args.files
     if args.changed:
@@ -123,9 +196,17 @@ def main() -> int:
         print("check-osv-config: no osv-scanner.toml given", file=sys.stderr)
         return 1
     errors = [e for p in configs for e in check_file(p)]
+    unchecked: list[str] = []
+    if args.osv_api:
+        errors += [e for p in configs for e in check_triggers(p, fetch_osv, unchecked)]
     for e in errors:
         print(e, file=sys.stderr)
-    print(f"check-osv-config: {len(configs)} files, {len(errors)} errors")
+    for u in unchecked:
+        print(f"{u}: not served by OSV, trigger not checked")
+    summary = f"check-osv-config: {len(configs)} files, {len(errors)} errors"
+    if args.osv_api:
+        summary += f", {len(unchecked)} ids OSV does not serve"
+    print(summary)
     return 1 if errors else 0
 
 

@@ -2,6 +2,7 @@
 # Feed check-osv-config.py the osv-scanner.toml files git knows about.
 #
 #   check-osv-config.sh            check every tracked exception file
+#                                  (CHECK_OSV_API=1: also against OSV)
 #   check-osv-config.sh BASE [HEAD]
 #                                  fail on gated paths HEAD (default: the
 #                                  checkout) changed since its merge base with
@@ -22,7 +23,13 @@ fi
 if [[ $# -eq 0 ]]; then
     # Without -r, xargs runs the check once even with no input, and the check
     # fails when it is given no file.
-    git ls-files -z -- osv-scanner.toml '**/osv-scanner.toml' | xargs -0 "$python" scripts/check-osv-config.py
+    # CHECK_OSV_API=1 (set in CI) also checks each trigger against OSV's
+    # fixed versions; that needs the network, so local hooks leave it off.
+    flags=()
+    if [[ "${CHECK_OSV_API:-0}" == 1 ]]; then
+        flags=(--osv-api)
+    fi
+    git ls-files -z -- osv-scanner.toml '**/osv-scanner.toml' | xargs -0 "$python" scripts/check-osv-config.py "${flags[@]}"
 else
     # --no-renames lists a renamed file under both names. pipefail turns a
     # failed diff into a failed check instead of an empty, passing list.
