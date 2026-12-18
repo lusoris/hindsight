@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -236,14 +237,20 @@ def _profile_env_lock(profile_env: Path):
     Every writer in this plugin (the database pin, the profile env rewrite) takes it, so neither replaces the
     file with a copy read before the other's write. The lock lives in ``<name>.env.lock`` beside the file: the
     env itself cannot carry it, because a swap replaces its inode. hindsight-embed writes the file from inside
-    ``ensure_running`` without this lock; in one start that runs after the pin, never during it."""
+    ``ensure_running`` without this lock, so ``_start_daemon`` holds it across that call too."""
     profile_env.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(profile_env.with_name(f"{profile_env.name}.lock")), os.O_RDWR | os.O_CREAT, 0o600)
     try:
         if sys.platform == "win32":
             import msvcrt
 
-            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            # LK_LOCK gives up after about 10 seconds; a daemon boot holds the lock longer, so wait like flock.
+            while True:
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.05)
             try:
                 yield
             finally:
@@ -339,10 +346,13 @@ def _start_daemon(config: dict[str, str], profile: str) -> str:
                 raise
             logger.warning("Profile %r env could not be updated; reusing its running daemon unchanged.", profile)
             return manager.get_url(profile)
-    if _embed_scrubs_parent_env():
-        started = manager.ensure_running(config, profile)
-    else:
-        started = manager.is_running(profile) or _start_daemon_in_clean_child(config, profile)
+    # hindsight-embed rewrites the profile env from its own snapshot while it registers the profile, on reuse as
+    # well as on start, without this lock. Holding it here keeps a pin from another start out of that window.
+    with _profile_env_lock(_embedded_profile_env_path({"profile": profile})):
+        if _embed_scrubs_parent_env():
+            started = manager.ensure_running(config, profile)
+        else:
+            started = manager.is_running(profile) or _start_daemon_in_clean_child(config, profile)
     if not started:
         raise RuntimeError(f"Failed to start the Hindsight daemon for profile {profile!r}")
     return manager.get_url(profile)

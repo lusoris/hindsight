@@ -570,3 +570,41 @@ def test_a_rewrite_keeps_values_it_does_not_own_as_written(hermes_env):
 
     assert path.read_text(encoding="utf-8").endswith(kept)
     assert embedded._load_simple_env(path)["HINDSIGHT_API_TENANT_API_KEY"] == '"t"'
+
+
+def test_a_pin_waits_for_the_embed_registration_of_a_running_daemon(monkeypatch, hermes_env):
+    """hindsight-embed rewrites the profile env from a snapshot when it registers a running daemon's profile.
+    A second start whose short probe missed that daemon must not pin in between, or the rewrite drops the pin."""
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", _OTHER_URL)
+    path = _profile_with_database(hermes_env, "HINDSIGHT_API_PORT=9100\n")
+    registering, go = threading.Event(), threading.Event()
+
+    def register(config, profile):  # what ensure_running does for a daemon it finds running
+        snapshot = path.read_text(encoding="utf-8")
+        registering.set()
+        assert go.wait(5), "the test never released the registration"
+        path.write_text(snapshot, encoding="utf-8")
+        return True
+
+    def manager(running):
+        return SimpleNamespace(
+            get_database_url=_PIN_MANAGER.get_database_url,
+            is_running=lambda profile: running,
+            ensure_running=register,
+            get_url=lambda profile: "http://127.0.0.1:54321",
+        )
+
+    monkeypatch.setattr(embedded, "_embed_scrubs_parent_env", lambda: True)
+    errors = []
+    monkeypatch.setitem(sys.modules, "hindsight_embed", SimpleNamespace(get_embed_manager=lambda: manager(True)))
+    reuse = _in_thread(lambda: embedded._start_daemon({}, "my.team"), errors)
+    assert registering.wait(5)
+    missed = manager(False)
+    pin = _in_thread(lambda: embedded._keep_profile_database(missed, "my.team"), errors)
+    pin.join(0.5)
+    go.set()
+    reuse.join(5)
+    pin.join(5)
+
+    assert errors == []
+    assert embedded._load_simple_env(path)["HINDSIGHT_EMBED_API_DATABASE_URL"] == "pg0://hindsight-embed-my-team"
