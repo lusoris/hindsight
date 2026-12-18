@@ -279,15 +279,16 @@ def test_http_logging_level_is_configurable(monkeypatch):
     clear_config_cache()
     try:
         configure_http_logging()
-        assert logging.getLogger("httpx").level == logging.DEBUG
-        assert logging.getLogger("httpcore").level == logging.DEBUG
+        # openai 3 traces under httpx2 and httpcore2, openai 2 under the older names.
+        for name in ("httpx", "httpcore", "httpx2", "httpcore2"):
+            assert logging.getLogger(name).level == logging.DEBUG, name
     finally:
         monkeypatch.delenv(ENV_LLM_HTTP_LOG_LEVEL, raising=False)
         clear_config_cache()
         configure_http_logging()
 
-    assert logging.getLogger("httpx").level == logging.WARNING
-    assert logging.getLogger("httpcore").level == logging.WARNING
+    for name in ("httpx", "httpcore", "httpx2", "httpcore2"):
+        assert logging.getLogger(name).level == logging.WARNING, name
 
 
 def test_unparseable_http_log_level_falls_back(monkeypatch):

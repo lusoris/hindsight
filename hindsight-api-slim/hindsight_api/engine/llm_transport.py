@@ -129,8 +129,12 @@ def describe_llm_error(err: BaseException) -> str:
     return described if cause == _NO_CAUSE else f"{described} [{cause}]"
 
 
+# openai 2 sends through httpx and httpcore, openai 3 through their successors.
+HTTP_LOGGERS = ("httpx", "httpcore", "httpx2", "httpcore2")
+
+
 def configure_http_logging() -> None:
-    """Apply the configured level to the ``httpx`` and ``httpcore`` loggers.
+    """Apply the configured level to the HTTP client loggers (``HTTP_LOGGERS``).
 
     Default WARNING keeps a per-request line out of normal operation. DEBUG turns
     ``httpcore`` into the instrument that names the phase a stalled request is stuck
@@ -142,5 +146,5 @@ def configure_http_logging() -> None:
     if not isinstance(level, int):
         logger.warning(f"{ENV_LLM_HTTP_LOG_LEVEL}={raw!r} is not a log level; using {DEFAULT_LLM_HTTP_LOG_LEVEL}")
         level = logging.getLevelName(DEFAULT_LLM_HTTP_LOG_LEVEL)
-    for name in ("httpx", "httpcore"):
+    for name in HTTP_LOGGERS:
         logging.getLogger(name).setLevel(level)

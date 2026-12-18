@@ -31,6 +31,10 @@ logger = logging.getLogger(__name__.rpartition(".")[0])
 # vars". See #13125.
 _PORT_HEALTH_GRACE_ENV = "HINDSIGHT_EMBED_PORT_HEALTH_GRACE_TIMEOUT"
 
+# The daemon's database: hindsight-embed reads the first name before the second.
+_EMBED_DATABASE_URL = "HINDSIGHT_EMBED_API_DATABASE_URL"
+_API_DATABASE_URL = "HINDSIGHT_API_DATABASE_URL"
+
 # Stale embedded-daemon connection markers (client recreated, operation retried once).
 _RETRIABLE_CONNECTION_MARKERS = (
     "cannot connect to host",
@@ -224,6 +228,47 @@ def _installed_api_binary_exists() -> bool:
     return any(shutil.which("hindsight-api", path=path) for path in candidates if path)
 
 
+def _keep_profile_database(manager: Any, profile: str) -> None:
+    """Pin *profile* to its own pg0 database when an inherited URL would move it elsewhere.
+
+    The hindsight-embed releases this plugin allowed before (< 1) ignored ``HINDSIGHT_API_DATABASE_URL``
+    and always used the profile's own pg0. Since 1.2.0 the daemon connects to that URL, so an update alone
+    would hide every stored memory and send new ones to another database. A profile whose pg0 exists keeps
+    it; the line lands in the profile env because ``hindsight-embed`` reads that file too. A failed write
+    raises: starting anyway would be the silent switch this prevents.
+    """
+    path = _embedded_profile_env_path({"profile": profile})
+    on_disk = _load_simple_env(path)
+    if on_disk.get(_EMBED_DATABASE_URL) or os.environ.get(_EMBED_DATABASE_URL):
+        return  # chosen on purpose
+    url = on_disk.get(_API_DATABASE_URL) or os.environ.get(_API_DATABASE_URL)
+    if not url:
+        return
+    own = manager.get_database_url(profile)
+    if url == own or not (Path.home() / ".pg0" / "instances" / own.removeprefix("pg0://")).is_dir():
+        return
+    text = path.read_text(encoding="utf-8-sig", errors="replace") if path.exists() else ""
+    if text and not text.endswith("\n"):
+        text += "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Swap a finished file in: a reader must never see the env half written.
+    temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        _secure_write_profile_env(temp, f"{text}{_EMBED_DATABASE_URL}={own}\n")
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+    # Never log the URL itself: it can hold a password.
+    logger.warning(
+        "%s is set, but profile %r already has its own database; keeping that one. To use the other database, "
+        "set %s to its URL in %s.",
+        _API_DATABASE_URL,
+        profile,
+        _EMBED_DATABASE_URL,
+        path,
+    )
+
+
 def _start_daemon(config: dict[str, str], profile: str) -> str:
     """Start (or reuse) the out-of-process daemon for *profile* and return its base URL.
 
@@ -242,6 +287,7 @@ def _start_daemon(config: dict[str, str], profile: str) -> str:
     from hindsight_embed import get_embed_manager
 
     manager = get_embed_manager()
+    _keep_profile_database(manager, profile)
     if _embed_scrubs_parent_env():
         started = manager.ensure_running(config, profile)
     else:

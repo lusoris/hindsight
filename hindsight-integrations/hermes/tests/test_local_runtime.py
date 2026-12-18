@@ -8,6 +8,7 @@ this venv keeps only a client plus the daemon manager.
 """
 
 import json
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -353,3 +354,83 @@ def test_a_rewrite_keeps_the_keys_the_plugin_does_not_own(hermes_env):
         "HINDSIGHT_API_TENANT_API_KEY": "t",
     }
     assert embedded._profile_env_drifted(_CFG) is False
+
+
+def _profile_with_database(tmp_path, env_text: str, *, has_database: bool = True):
+    """A profile env under the test's HOME, with or without the profile's own pg0 instance."""
+    path = tmp_path / ".hindsight" / "profiles" / "my.team.env"
+    path.parent.mkdir(parents=True)
+    path.write_text(env_text, encoding="utf-8")
+    if has_database:
+        (tmp_path / ".pg0" / "instances" / "hindsight-embed-my-team").mkdir(parents=True)
+    return path
+
+
+def _run_start(monkeypatch, path):
+    """Start the daemon through a fake manager; return the profile env it would have read at boot."""
+    seen = []
+    manager = SimpleNamespace(
+        get_database_url=lambda profile: "pg0://hindsight-embed-" + profile.replace(".", "-"),
+        ensure_running=lambda config, profile: seen.append(path.read_text(encoding="utf-8")) or True,
+        get_url=lambda profile: "http://127.0.0.1:54321",
+    )
+    monkeypatch.setitem(sys.modules, "hindsight_embed", SimpleNamespace(get_embed_manager=lambda: manager))
+    monkeypatch.setattr(embedded, "_embed_scrubs_parent_env", lambda: True)
+    embedded._start_daemon({}, "my.team")
+    return seen[0]
+
+
+_OWN_DATABASE = "HINDSIGHT_EMBED_API_DATABASE_URL=pg0://hindsight-embed-my-team\n"
+_OTHER_URL = "postgresql://u:hunter2@db/other"
+
+
+@pytest.mark.parametrize("where", ["process", "profile"])
+def test_an_existing_profile_keeps_its_database_when_an_api_url_is_set(monkeypatch, hermes_env, caplog, where):
+    """hindsight-embed < 1 ignored HINDSIGHT_API_DATABASE_URL, 1.3.1 connects to it: updating must not move
+    a profile off the database that holds its memories."""
+    text = "# mine\nHINDSIGHT_API_PORT=9100"
+    if where == "process":
+        monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", _OTHER_URL)
+    else:
+        text += f"\nHINDSIGHT_API_DATABASE_URL={_OTHER_URL}"
+    path = _profile_with_database(hermes_env, text)
+
+    assert _run_start(monkeypatch, path) == f"{text}\n{_OWN_DATABASE}"
+    assert "keeping that one" in caplog.text
+    assert "hunter2" not in caplog.text
+    if os.name == "posix":
+        assert path.stat().st_mode & 0o777 == 0o600
+    assert [p.name for p in path.parent.iterdir()] == [path.name]
+    # The next start finds the line and leaves the file alone.
+    assert _run_start(monkeypatch, path) == f"{text}\n{_OWN_DATABASE}"
+
+
+@pytest.mark.parametrize(
+    ("text", "process", "has_database"),
+    [
+        ("", {}, True),  # no URL in play
+        ("", {"HINDSIGHT_API_DATABASE_URL": _OTHER_URL}, False),  # new profile: the URL is the user's choice
+        (f"HINDSIGHT_EMBED_API_DATABASE_URL={_OTHER_URL}\n", {"HINDSIGHT_API_DATABASE_URL": _OTHER_URL}, True),
+        ("", {"HINDSIGHT_EMBED_API_DATABASE_URL": _OTHER_URL, "HINDSIGHT_API_DATABASE_URL": _OTHER_URL}, True),
+        ("HINDSIGHT_API_DATABASE_URL=pg0://hindsight-embed-my-team\n", {}, True),  # already its own
+    ],
+)
+def test_a_chosen_database_is_left_alone(monkeypatch, hermes_env, text, process, has_database):
+    for key, value in process.items():
+        monkeypatch.setenv(key, value)
+    path = _profile_with_database(hermes_env, text, has_database=has_database)
+    assert _run_start(monkeypatch, path) == text
+
+
+def test_the_daemon_does_not_start_when_the_database_cannot_be_pinned(monkeypatch, hermes_env):
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", _OTHER_URL)
+    path = _profile_with_database(hermes_env, "HINDSIGHT_API_PORT=9100\n")
+
+    def refuse(*_args):
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(embedded.os, "replace", refuse)
+    with pytest.raises(PermissionError):
+        _run_start(monkeypatch, path)
+    assert path.read_text(encoding="utf-8") == "HINDSIGHT_API_PORT=9100\n"
+    assert [p.name for p in path.parent.iterdir()] == [path.name]
