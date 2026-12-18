@@ -569,3 +569,18 @@ def test_setup_keeps_a_saved_llm_key_as_written(monkeypatch, hermes_env, saved_i
     assert embedded._load_simple_env(profile)["HINDSIGHT_API_LLM_API_KEY"] == '"k"'
     if saved_in == "hermes":
         assert f"HINDSIGHT_LLM_API_KEY={line}\n" in hermes_env_file.read_text(encoding="utf-8")
+
+
+def test_a_rewrite_keeps_a_saved_key_it_fell_back_to_as_written(hermes_env):
+    """No key in config or secret scope: the build falls back to the saved one. A rewrite for other drift must
+    write it back as it was, not decoded, or a key that starts and ends with a quote loses a layer."""
+    key_line = """HINDSIGHT_API_LLM_API_KEY='"k"'\n"""
+    path = _profile_env(key_line + "HINDSIGHT_API_LLM_PROVIDER=openai\nHINDSIGHT_API_LLM_MODEL=old-model\n")
+    config = {"profile": "hermes", "llm_provider": "openai", "llm_model": "gpt"}
+    assert embedded._profile_env_drifted(config)
+
+    embedded._materialize_embedded_profile_env(config)
+
+    assert key_line in path.read_text(encoding="utf-8")
+    assert embedded._load_simple_env(path)["HINDSIGHT_API_LLM_MODEL"] == "gpt"
+    assert embedded._profile_env_drifted(config) is False

@@ -266,9 +266,9 @@ def _pin_profile_database(manager: Any, config: dict[str, str], profile: str) ->
         _PINNED_PROFILES.add(profile)
         # Never log the URL itself: it can hold a password.
         logger.warning(
-            "%s is set, but profile %r already has its own database; Hermes starts it on that one. A daemon "
-            "started outside Hermes would use the other database: add %s=%s to %s to keep it everywhere, or "
-            "set it to the other database's URL to move.",
+            "%s is set, but profile %r already has its own database; a daemon Hermes starts for it uses that one. "
+            "A daemon started outside Hermes, including one already running, uses the other database: add %s=%s "
+            "to %s to keep it everywhere, or set it to the other database's URL to move.",
             _API_DATABASE_URL,
             profile,
             _EMBED_DATABASE_URL,
@@ -493,11 +493,16 @@ def _materialize_embedded_profile_env(config: dict[str, Any], *, llm_api_key: st
     profile_env = _embedded_profile_env_path(config)
     profile_env.parent.mkdir(parents=True, exist_ok=True)
     env_values = _build_embedded_profile_env(config, llm_api_key=llm_api_key)
-    # Keep the keys this plugin does not own (see _PLUGIN_PROFILE_ENV_KEYS) as written: the daemon unquotes
-    # on read, so a value unquoted here would lose one more layer of quotes on every rewrite.
+    # Keep values as written where they stay the same: the keys this plugin does not own (see
+    # _PLUGIN_PROFILE_ENV_KEYS), and owned keys whose value did not change (a saved LLM key the build fell back
+    # to). The daemon unquotes on read, so writing the decoded value would strip one more layer of quotes from
+    # a value that itself starts and ends with one, on every rewrite.
+    decoded = _load_simple_env(profile_env)
     for key, value in _load_simple_env(profile_env, unquote=False).items():
         if key not in _PLUGIN_PROFILE_ENV_KEYS:
             env_values.setdefault(key, value)
+        elif env_values.get(key) == decoded.get(key):
+            env_values[key] = value
     content = "".join(f"{key}={value}\n" for key, value in env_values.items())
     try:
         _secure_write_profile_env(profile_env, content)
