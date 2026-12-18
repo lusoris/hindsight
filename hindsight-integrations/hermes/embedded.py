@@ -229,6 +229,49 @@ def _installed_api_binary_exists() -> bool:
     return any(shutil.which("hindsight-api", path=path) for path in candidates if path)
 
 
+@contextlib.contextmanager
+def _profile_env_lock(profile_env: Path):
+    """Hold an exclusive lock for one read-modify-replace of *profile_env*, across threads and processes.
+
+    Every writer in this plugin (the database pin, the profile env rewrite) takes it, so neither replaces the
+    file with a copy read before the other's write. The lock lives in ``<name>.env.lock`` beside the file: the
+    env itself cannot carry it, because a swap replaces its inode. hindsight-embed writes the file from inside
+    ``ensure_running`` without this lock; in one start that runs after the pin, never during it."""
+    profile_env.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(profile_env.with_name(f"{profile_env.name}.lock")), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield  # closing the descriptor releases the lock
+    finally:
+        os.close(fd)
+
+
+def _database_to_pin(manager: Any, profile: str, path: Path) -> str | None:
+    """The profile's own pg0 URL when an inherited database URL would move *profile* off it, else None."""
+    on_disk = _load_simple_env(path)
+    if on_disk.get(_EMBED_DATABASE_URL) or os.environ.get(_EMBED_DATABASE_URL):
+        return None  # chosen on purpose
+    url = on_disk.get(_API_DATABASE_URL) or os.environ.get(_API_DATABASE_URL)
+    if not url:
+        return None
+    own = manager.get_database_url(profile)
+    if url == own or not (Path.home() / ".pg0" / "instances" / own.removeprefix("pg0://")).is_dir():
+        return None
+    return own
+
+
 def _keep_profile_database(manager: Any, profile: str) -> None:
     """Pin *profile* to its own pg0 database when an inherited URL would move it elsewhere.
 
@@ -239,26 +282,23 @@ def _keep_profile_database(manager: Any, profile: str) -> None:
     raises: starting anyway would be the silent switch this prevents.
     """
     path = _embedded_profile_env_path({"profile": profile})
-    on_disk = _load_simple_env(path)
-    if on_disk.get(_EMBED_DATABASE_URL) or os.environ.get(_EMBED_DATABASE_URL):
-        return  # chosen on purpose
-    url = on_disk.get(_API_DATABASE_URL) or os.environ.get(_API_DATABASE_URL)
-    if not url:
+    if _database_to_pin(manager, profile, path) is None:
         return
-    own = manager.get_database_url(profile)
-    if url == own or not (Path.home() / ".pg0" / "instances" / own.removeprefix("pg0://")).is_dir():
-        return
-    text = path.read_text(encoding="utf-8-sig", errors="replace") if path.exists() else ""
-    if text and not text.endswith("\n"):
-        text += "\n"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # Swap a finished file in: a reader must never see the env half written.
-    temp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        _secure_write_profile_env(temp, f"{text}{_EMBED_DATABASE_URL}={own}\n")
-        os.replace(temp, path)
-    finally:
-        temp.unlink(missing_ok=True)
+    with _profile_env_lock(path):
+        # Again under the lock: another writer may have pinned or chosen a database since the first look.
+        own = _database_to_pin(manager, profile, path)
+        if own is None:
+            return
+        text = path.read_text(encoding="utf-8-sig", errors="replace") if path.exists() else ""
+        if text and not text.endswith("\n"):
+            text += "\n"
+        # Swap a finished file in: a reader must never see the env half written.
+        temp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            _secure_write_profile_env(temp, f"{text}{_EMBED_DATABASE_URL}={own}\n")
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
     # Never log the URL itself: it can hold a password.
     logger.warning(
         "%s is set, but profile %r already has its own database; keeping that one. To use the other database, "
@@ -290,7 +330,15 @@ def _start_daemon(config: dict[str, str], profile: str) -> str:
     manager = get_embed_manager()
     # Only a daemon that starts now reads the profile env; a running one keeps serving as it is.
     if not manager.is_running(profile):
-        _keep_profile_database(manager, profile)
+        try:
+            _keep_profile_database(manager, profile)
+        except OSError:
+            # is_running is a short probe that can miss a busy daemon. If a second look finds it, reuse it as it
+            # is and skip ensure_running: nothing boots here, so nothing reads the unpinned env. Else fail closed.
+            if not manager.is_running(profile):
+                raise
+            logger.warning("Profile %r env could not be updated; reusing its running daemon unchanged.", profile)
+            return manager.get_url(profile)
     if _embed_scrubs_parent_env():
         started = manager.ensure_running(config, profile)
     else:
@@ -323,11 +371,12 @@ def _daemon_is_running(profile: str) -> bool:
         return False
 
 
-def _load_simple_env(path) -> dict[str, str]:
+def _load_simple_env(path, *, unquote: bool = True) -> dict[str, str]:
     """Parse a KEY=VALUE env file the way the daemon does (``hindsight_embed.profile_manager.parse_env_file``):
     comments and blank lines skipped, ``export KEY=value`` accepted, one pair of matching surrounding quotes
     dropped, the last assignment of a key kept. utf-8-sig: also used on the Hermes .env during post_setup,
-    where a Notepad BOM would stick to the first key."""
+    where a Notepad BOM would stick to the first key. ``unquote=False`` keeps each value as written, quotes
+    included, for a rewrite that must hand the daemon the same text it would have read."""
     if not path.exists():
         return {}
     env: dict[str, str] = {}
@@ -339,7 +388,7 @@ def _load_simple_env(path) -> dict[str, str]:
             continue
         key, value = line.split("=", 1)
         value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        if unquote and len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
         env[key.strip()] = value
     return env
@@ -486,16 +535,18 @@ def _materialize_embedded_profile_env(config: dict[str, Any], *, llm_api_key: st
     profile_env = _embedded_profile_env_path(config)
     profile_env.parent.mkdir(parents=True, exist_ok=True)
     env_values = _build_embedded_profile_env(config, llm_api_key=llm_api_key)
-    # Keep the keys this plugin does not own (see _PLUGIN_PROFILE_ENV_KEYS).
-    for key, value in _load_simple_env(profile_env).items():
-        if key not in _PLUGIN_PROFILE_ENV_KEYS:
-            env_values.setdefault(key, value)
-    content = "".join(f"{key}={value}\n" for key, value in env_values.items())
-    try:
-        _secure_write_profile_env(profile_env, content)
-        _validate_profile_env_permissions(profile_env)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            profile_env.unlink()
-        raise
+    with _profile_env_lock(profile_env):
+        # Keep the keys this plugin does not own (see _PLUGIN_PROFILE_ENV_KEYS) as written: the daemon unquotes
+        # on read, so a value unquoted here would lose one more layer of quotes on every rewrite.
+        for key, value in _load_simple_env(profile_env, unquote=False).items():
+            if key not in _PLUGIN_PROFILE_ENV_KEYS:
+                env_values.setdefault(key, value)
+        content = "".join(f"{key}={value}\n" for key, value in env_values.items())
+        try:
+            _secure_write_profile_env(profile_env, content)
+            _validate_profile_env_permissions(profile_env)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                profile_env.unlink()
+            raise
     return profile_env
