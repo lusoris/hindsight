@@ -55,7 +55,12 @@ re-setup.
 
 That also holds on a machine that has `HINDSIGHT_API_DATABASE_URL` set. Embed releases before 1.2.0
 ignored it and newer ones connect to it, so a profile that already has its own database would lose sight
-of its memories. The plugin prevents that: it adds this line to the profile env and logs a warning.
+of its memories. The plugin prevents that for every daemon Hermes starts: it hands embed the profile's own
+database with the start request, without writing to the profile env, and logs a warning once.
+
+A daemon started outside Hermes, for example by the `hindsight-embed` CLI, does not get that and connects
+to `HINDSIGHT_API_DATABASE_URL`. To keep the profile on its own database everywhere, add this line to
+`~/.hindsight/profiles/<profile>.env`:
 
 ```bash
 HINDSIGHT_EMBED_API_DATABASE_URL=pg0://hindsight-embed-<profile>

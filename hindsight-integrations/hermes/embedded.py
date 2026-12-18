@@ -12,9 +12,6 @@ import shutil
 import subprocess
 import sys
 import sysconfig
-import time
-import urllib.request
-import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -231,44 +228,14 @@ def _installed_api_binary_exists() -> bool:
     return any(shutil.which("hindsight-api", path=path) for path in candidates if path)
 
 
-@contextlib.contextmanager
-def _profile_env_lock(profile_env: Path):
-    """Hold an exclusive lock for one read-modify-replace of *profile_env*, across threads and processes.
+def _database_pin(manager: Any, profile: str) -> str | None:
+    """The profile's own pg0 URL when an inherited database URL would move *profile* off it, else None.
 
-    Every writer in this plugin (the database pin, the profile env rewrite) takes it, so neither replaces the
-    file with a copy read before the other's write. The lock lives in ``<name>.env.lock`` beside the file: the
-    env itself cannot carry it, because a swap replaces its inode. hindsight-embed writes the file from inside
-    ``ensure_running`` without this lock, so ``_start_daemon`` holds it across that call too."""
-    profile_env.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(profile_env.with_name(f"{profile_env.name}.lock")), os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        if sys.platform == "win32":
-            import msvcrt
-
-            # LK_LOCK gives up after about 10 seconds; a daemon boot holds the lock longer, so wait like flock.
-            while True:
-                try:
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError:
-                    time.sleep(0.05)
-            try:
-                yield
-            finally:
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            yield  # closing the descriptor releases the lock
-    finally:
-        os.close(fd)
-
-
-def _database_to_pin(manager: Any, profile: str, path: Path) -> str | None:
-    """The profile's own pg0 URL when an inherited database URL would move *profile* off it, else None."""
-    on_disk = _load_simple_env(path)
+    The hindsight-embed releases this plugin allowed before (< 1) ignored ``HINDSIGHT_API_DATABASE_URL``
+    and always used the profile's own pg0. Since 1.2.0 the daemon connects to that URL, so an update alone
+    would hide every stored memory and send new ones to another database. A profile whose pg0 exists keeps
+    it, unless ``HINDSIGHT_EMBED_API_DATABASE_URL`` was chosen in the profile env or the environment."""
+    on_disk = _load_simple_env(_embedded_profile_env_path({"profile": profile}))
     if on_disk.get(_EMBED_DATABASE_URL) or os.environ.get(_EMBED_DATABASE_URL):
         return None  # chosen on purpose
     url = on_disk.get(_API_DATABASE_URL) or os.environ.get(_API_DATABASE_URL)
@@ -280,63 +247,35 @@ def _database_to_pin(manager: Any, profile: str, path: Path) -> str | None:
     return own
 
 
-def _keep_profile_database(manager: Any, profile: str) -> None:
-    """Pin *profile* to its own pg0 database when an inherited URL would move it elsewhere.
-
-    The hindsight-embed releases this plugin allowed before (< 1) ignored ``HINDSIGHT_API_DATABASE_URL``
-    and always used the profile's own pg0. Since 1.2.0 the daemon connects to that URL, so an update alone
-    would hide every stored memory and send new ones to another database. A profile whose pg0 exists keeps
-    it; the line lands in the profile env because ``hindsight-embed`` reads that file too. A failed write
-    raises: starting anyway would be the silent switch this prevents.
-    """
-    path = _embedded_profile_env_path({"profile": profile})
-    if _database_to_pin(manager, profile, path) is None:
-        return
-    with _profile_env_lock(path):
-        # Again under the lock: another writer may have pinned or chosen a database since the first look.
-        own = _database_to_pin(manager, profile, path)
-        if own is None:
-            return
-        text = path.read_text(encoding="utf-8-sig", errors="replace") if path.exists() else ""
-        if text and not text.endswith("\n"):
-            text += "\n"
-        # Swap a finished file in: a reader must never see the env half written.
-        temp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
-        try:
-            _secure_write_profile_env(temp, f"{text}{_EMBED_DATABASE_URL}={own}\n")
-            os.replace(temp, path)
-        finally:
-            temp.unlink(missing_ok=True)
-    # Never log the URL itself: it can hold a password.
-    logger.warning(
-        "%s is set, but profile %r already has its own database; keeping that one. To use the other database, "
-        "set %s to its URL in %s.",
-        _API_DATABASE_URL,
-        profile,
-        _EMBED_DATABASE_URL,
-        path,
-    )
+_PINNED_PROFILES: set[str] = set()
 
 
-# hindsight-embed's own HEALTH_PROBE_TIMEOUT default; is_running uses its 2 s liveness budget.
-_REUSE_PROBE_TIMEOUT = 10.0
+def _pin_profile_database(manager: Any, config: dict[str, str], profile: str) -> dict[str, str]:
+    """*config* with the profile's own database added when an inherited URL would move it (see _database_pin).
 
-
-def _daemon_answers(url: str) -> bool:
-    """Whether a Hindsight daemon answers ``/health`` at *url* within the long probe budget. Starts nothing.
-
-    The answer must be Hindsight's own (``status`` healthy, ``database`` connected, as hindsight-embed checks
-    in ``_port_health_ok``), not any 200 from whatever holds the port. Proxies are off: a proxy from the
-    environment must not answer for a local daemon."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        with opener.open(f"{url}/health", timeout=_REUSE_PROBE_TIMEOUT) as response:
-            if response.status != 200:
-                return False
-            health = json.loads(response.read())
-    except (OSError, ValueError):
-        return False
-    return isinstance(health, dict) and health.get("status") == "healthy" and health.get("database") == "connected"
+    The pin travels in the config handed to ``ensure_running``, never in a file: hindsight-embed 1.3.1 merges
+    that config over the profile env and reads ``HINDSIGHT_EMBED_API_DATABASE_URL`` from it first when it
+    launches a daemon (``resolve_database_url``), and its profile registration keeps only ``HINDSIGHT_API_*``
+    keys. So the pin applies exactly at the manager's own launch decision, whether a daemon was running or
+    not, and the profile env stays the user's. A daemon started outside Hermes (the ``hindsight-embed`` CLI)
+    gets no pin; the warning says how to make it permanent."""
+    own = _database_pin(manager, profile)
+    if own is None:
+        return config
+    if profile not in _PINNED_PROFILES:
+        _PINNED_PROFILES.add(profile)
+        # Never log the URL itself: it can hold a password.
+        logger.warning(
+            "%s is set, but profile %r already has its own database; Hermes starts it on that one. A daemon "
+            "started outside Hermes would use the other database: add %s=%s to %s to keep it everywhere, or "
+            "set it to the other database's URL to move.",
+            _API_DATABASE_URL,
+            profile,
+            _EMBED_DATABASE_URL,
+            own,
+            _embedded_profile_env_path({"profile": profile}),
+        )
+    return {**config, _EMBED_DATABASE_URL: own}
 
 
 def _start_daemon(config: dict[str, str], profile: str) -> str:
@@ -357,24 +296,11 @@ def _start_daemon(config: dict[str, str], profile: str) -> str:
     from hindsight_embed import get_embed_manager
 
     manager = get_embed_manager()
-    # Only a daemon that starts now reads the profile env; a running one keeps serving as it is.
-    if not manager.is_running(profile):
-        try:
-            _keep_profile_database(manager, profile)
-        except OSError:
-            # is_running is a short probe that can miss a busy daemon. If a longer one finds it, reuse it as it is
-            # and skip ensure_running: nothing boots here, so nothing reads the unpinned env. Else fail closed.
-            if not _daemon_answers(manager.get_url(profile)):
-                raise
-            logger.warning("Profile %r env could not be updated; reusing its running daemon unchanged.", profile)
-            return manager.get_url(profile)
-    # hindsight-embed rewrites the profile env from its own snapshot while it registers the profile, on reuse as
-    # well as on start, without this lock. Holding it here keeps a pin from another start out of that window.
-    with _profile_env_lock(_embedded_profile_env_path({"profile": profile})):
-        if _embed_scrubs_parent_env():
-            started = manager.ensure_running(config, profile)
-        else:
-            started = manager.is_running(profile) or _start_daemon_in_clean_child(config, profile)
+    config = _pin_profile_database(manager, config, profile)
+    if _embed_scrubs_parent_env():
+        started = manager.ensure_running(config, profile)
+    else:
+        started = manager.is_running(profile) or _start_daemon_in_clean_child(config, profile)
     if not started:
         raise RuntimeError(f"Failed to start the Hindsight daemon for profile {profile!r}")
     return manager.get_url(profile)
@@ -567,18 +493,17 @@ def _materialize_embedded_profile_env(config: dict[str, Any], *, llm_api_key: st
     profile_env = _embedded_profile_env_path(config)
     profile_env.parent.mkdir(parents=True, exist_ok=True)
     env_values = _build_embedded_profile_env(config, llm_api_key=llm_api_key)
-    with _profile_env_lock(profile_env):
-        # Keep the keys this plugin does not own (see _PLUGIN_PROFILE_ENV_KEYS) as written: the daemon unquotes
-        # on read, so a value unquoted here would lose one more layer of quotes on every rewrite.
-        for key, value in _load_simple_env(profile_env, unquote=False).items():
-            if key not in _PLUGIN_PROFILE_ENV_KEYS:
-                env_values.setdefault(key, value)
-        content = "".join(f"{key}={value}\n" for key, value in env_values.items())
-        try:
-            _secure_write_profile_env(profile_env, content)
-            _validate_profile_env_permissions(profile_env)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                profile_env.unlink()
-            raise
+    # Keep the keys this plugin does not own (see _PLUGIN_PROFILE_ENV_KEYS) as written: the daemon unquotes
+    # on read, so a value unquoted here would lose one more layer of quotes on every rewrite.
+    for key, value in _load_simple_env(profile_env, unquote=False).items():
+        if key not in _PLUGIN_PROFILE_ENV_KEYS:
+            env_values.setdefault(key, value)
+    content = "".join(f"{key}={value}\n" for key, value in env_values.items())
+    try:
+        _secure_write_profile_env(profile_env, content)
+        _validate_profile_env_permissions(profile_env)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            profile_env.unlink()
+        raise
     return profile_env

@@ -7,14 +7,9 @@ otel-semconv>=0.65b0 against mistralai's <0.61 — so the daemon runs as a separ
 this venv keeps only a client plus the daemon manager.
 """
 
-import contextlib
-import http.server
 import json
 import os
-import socket
 import sys
-import threading
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -378,44 +373,75 @@ def _profile_with_database(tmp_path, env_text: str, *, has_database: bool = True
     return path
 
 
-def _run_start(monkeypatch, path, *, running=False):
-    """Start the daemon through a fake manager; return the profile env it would have read at boot."""
+def _own_database(profile):
+    return "pg0://hindsight-embed-" + profile.replace(".", "-")
+
+
+def _start(monkeypatch, *, running=False, scrubs=True, ensure_running=None):
+    """Start the daemon through a fake manager; return the config the launch decision received."""
     seen = []
+
+    def record(config, profile):
+        seen.append(config)
+        return True
+
     manager = SimpleNamespace(
-        get_database_url=lambda profile: "pg0://hindsight-embed-" + profile.replace(".", "-"),
+        get_database_url=_own_database,
         is_running=lambda profile: running,
-        ensure_running=lambda config, profile: seen.append(path.read_text(encoding="utf-8")) or True,
-        get_url=lambda profile: _closed_url(),
+        ensure_running=ensure_running or record,
+        get_url=lambda profile: "http://127.0.0.1:54321",
     )
     monkeypatch.setitem(sys.modules, "hindsight_embed", SimpleNamespace(get_embed_manager=lambda: manager))
-    monkeypatch.setattr(embedded, "_embed_scrubs_parent_env", lambda: True)
-    embedded._start_daemon({}, "my.team")
-    return seen[0]
+    monkeypatch.setattr(embedded, "_embed_scrubs_parent_env", lambda: scrubs)
+    monkeypatch.setattr(embedded, "_start_daemon_in_clean_child", record)
+    monkeypatch.setattr(embedded, "_PINNED_PROFILES", set())
+    assert embedded._start_daemon({"HINDSIGHT_API_LLM_MODEL": "gpt"}, "my.team") == "http://127.0.0.1:54321"
+    return seen[0] if seen else None
 
 
-_OWN_DATABASE = "HINDSIGHT_EMBED_API_DATABASE_URL=pg0://hindsight-embed-my-team\n"
+_OWN = "pg0://hindsight-embed-my-team"
 _OTHER_URL = "postgresql://u:hunter2@db/other"
+
+
+def _no_profile_writes(monkeypatch):
+    """Fail the test on any write the plugin could make to a profile env during a start."""
+
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("a daemon start wrote to the profile env")
+
+    monkeypatch.setattr(embedded, "_secure_write_profile_env", refuse)
+    monkeypatch.setattr(embedded.os, "replace", refuse)
 
 
 @pytest.mark.parametrize("where", ["process", "profile"])
 def test_an_existing_profile_keeps_its_database_when_an_api_url_is_set(monkeypatch, hermes_env, caplog, where):
     """hindsight-embed < 1 ignored HINDSIGHT_API_DATABASE_URL, 1.3.1 connects to it: updating must not move
-    a profile off the database that holds its memories."""
+    a profile off the database that holds its memories. The pin goes to the launch, not into the file."""
     text = "# mine\nHINDSIGHT_API_PORT=9100"
     if where == "process":
         monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", _OTHER_URL)
     else:
         text += f"\nHINDSIGHT_API_DATABASE_URL={_OTHER_URL}"
     path = _profile_with_database(hermes_env, text)
+    _no_profile_writes(monkeypatch)
 
-    assert _run_start(monkeypatch, path) == f"{text}\n{_OWN_DATABASE}"
-    assert "keeping that one" in caplog.text
+    config = _start(monkeypatch)
+
+    assert config == {"HINDSIGHT_API_LLM_MODEL": "gpt", "HINDSIGHT_EMBED_API_DATABASE_URL": _OWN}
+    assert path.read_text(encoding="utf-8") == text
+    assert [p.name for p in path.parent.iterdir()] == [path.name]
+    assert "own database" in caplog.text and "hindsight-embed" not in caplog.text.split("own database")[0]
     assert "hunter2" not in caplog.text
-    if os.name == "posix":
-        assert path.stat().st_mode & 0o777 == 0o600
-    assert [p.name for p in path.parent.iterdir() if p.suffix != ".lock"] == [path.name]
-    # The next start finds the line and leaves the file alone.
-    assert _run_start(monkeypatch, path) == f"{text}\n{_OWN_DATABASE}"
+
+
+def test_the_warning_is_logged_once_per_profile(monkeypatch, hermes_env, caplog):
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", _OTHER_URL)
+    _profile_with_database(hermes_env, "")
+    manager = SimpleNamespace(get_database_url=_own_database)
+    monkeypatch.setattr(embedded, "_PINNED_PROFILES", set())
+    for _ in range(3):
+        embedded._pin_profile_database(manager, {}, "my.team")
+    assert caplog.text.count("own database") == 1
 
 
 @pytest.mark.parametrize(
@@ -435,176 +461,69 @@ def test_a_chosen_database_is_left_alone(monkeypatch, hermes_env, text, process,
     for key, value in process.items():
         monkeypatch.setenv(key, value)
     path = _profile_with_database(hermes_env, text, has_database=has_database)
-    assert _run_start(monkeypatch, path) == text
+    assert _start(monkeypatch) == {"HINDSIGHT_API_LLM_MODEL": "gpt"}
+    assert path.read_text(encoding="utf-8") == text
 
 
-def test_the_daemon_does_not_start_when_the_database_cannot_be_pinned(monkeypatch, hermes_env):
+def test_a_daemon_that_answers_and_then_exits_is_replaced_on_the_profile_database(monkeypatch, hermes_env):
+    """The pin does not depend on Hermes seeing the daemon down: a daemon that answers is_running and exits
+    before hindsight-embed decides to launch is replaced on the profile's database. The launch resolves the
+    URL with hindsight-embed's own resolve_database_url over its own profile-then-config merge."""
+    from hindsight_embed.daemon_embed_manager import DaemonEmbedManager
+
     monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", _OTHER_URL)
     path = _profile_with_database(hermes_env, "HINDSIGHT_API_PORT=9100\n")
+    launched = []
 
-    def refuse(*_args):
-        raise PermissionError("read-only")
+    def exited_then_launch(config, profile):
+        merged = {**embedded._load_simple_env(path), **config}  # _start_daemon_locked's merge
+        resolver = SimpleNamespace(get_database_url=_own_database)
+        launched.append(DaemonEmbedManager.resolve_database_url(resolver, profile, merged))
+        return True
 
-    monkeypatch.setattr(embedded.os, "replace", refuse)
-    with pytest.raises(PermissionError):
-        _run_start(monkeypatch, path)
-    assert path.read_text(encoding="utf-8") == "HINDSIGHT_API_PORT=9100\n"
-    assert [p.name for p in path.parent.iterdir() if p.suffix != ".lock"] == [path.name]
+    _start(monkeypatch, running=True, ensure_running=exited_then_launch)
+    assert launched == [_OWN]
 
 
-def test_a_running_daemon_starts_even_when_the_profile_env_cannot_be_written(monkeypatch, hermes_env):
-    """The pin only matters to a daemon that boots now; a running one already serves the profile."""
+def test_the_old_embed_path_hands_the_pin_to_the_child(monkeypatch, hermes_env):
     monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", _OTHER_URL)
-    path = _profile_with_database(hermes_env, "HINDSIGHT_API_PORT=9100\n")
-
-    def refuse(*_args):
-        raise PermissionError("read-only")
-
-    monkeypatch.setattr(embedded.os, "replace", refuse)
-    assert _run_start(monkeypatch, path, running=True) == "HINDSIGHT_API_PORT=9100\n"
+    _profile_with_database(hermes_env, "")
+    assert _start(monkeypatch, scrubs=False)["HINDSIGHT_EMBED_API_DATABASE_URL"] == _OWN
 
 
-def _pause_the_pin_between_write_and_swap(monkeypatch):
-    """Hold the first pin after it wrote its temp file and before os.replace; return (paused, go) events."""
-    paused, go = threading.Event(), threading.Event()
-    write = embedded._secure_write_profile_env
-
-    def write_then_wait(target, text):
-        write(target, text)
-        if target.suffix == ".tmp" and not paused.is_set():
-            paused.set()
-            assert go.wait(5), "the test never released the pin"
-
-    monkeypatch.setattr(embedded, "_secure_write_profile_env", write_then_wait)
-    return paused, go
-
-
-def _in_thread(fn, errors):
-    def run():
-        try:
-            fn()
-        except BaseException as exc:  # surfaced by the test, not lost in the thread
-            errors.append(exc)
-
-    thread = threading.Thread(target=run)
-    thread.start()
-    return thread
-
-
-_PIN_MANAGER = SimpleNamespace(get_database_url=lambda profile: "pg0://hindsight-embed-" + profile.replace(".", "-"))
-
-
-def test_two_starts_of_one_profile_pin_one_after_the_other(monkeypatch, hermes_env):
-    """The second start waits for the first to swap its file in, then finds the pin and leaves the file alone."""
+@pytest.mark.skipif(os.name != "posix", reason="symlinks and mode bits")
+def test_a_start_leaves_a_symlinked_or_read_only_profile_env_untouched(monkeypatch, hermes_env):
+    """No sidecar, no swap: a start reads the profile env and writes nothing next to it."""
     monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", _OTHER_URL)
-    path = _profile_with_database(hermes_env, "HINDSIGHT_API_PORT=9100\n")
-    paused, go = _pause_the_pin_between_write_and_swap(monkeypatch)
-    errors = []
-
-    first = _in_thread(lambda: embedded._keep_profile_database(_PIN_MANAGER, "my.team"), errors)
-    assert paused.wait(5)
-    second = _in_thread(lambda: embedded._keep_profile_database(_PIN_MANAGER, "my.team"), errors)
-    second.join(0.5)
-    waited = second.is_alive()
-    go.set()
-    first.join(5)
-    second.join(5)
-
-    assert errors == []
-    assert waited, "the second start did not wait for the first one's lock"
-    assert path.read_text(encoding="utf-8") == f"HINDSIGHT_API_PORT=9100\n{_OWN_DATABASE}"
-    assert [p.name for p in path.parent.iterdir() if p.suffix != ".lock"] == [path.name]
-
-
-def test_a_profile_rewrite_during_the_pin_is_not_lost(monkeypatch, hermes_env):
-    """The pin swaps in a copy read before its write; a rewrite that lands in between must survive it."""
-    monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", _OTHER_URL)
-    path = _profile_with_database(hermes_env, "HINDSIGHT_API_PORT=9100\n")
-    paused, go = _pause_the_pin_between_write_and_swap(monkeypatch)
-    errors = []
-
-    pin = _in_thread(lambda: embedded._keep_profile_database(_PIN_MANAGER, "my.team"), errors)
-    assert paused.wait(5)
-    rewrite = _in_thread(lambda: embedded._materialize_embedded_profile_env({**_CFG, "profile": "my.team"}), errors)
-    rewrite.join(0.5)
-    go.set()
-    pin.join(5)
-    rewrite.join(5)
-
-    assert errors == []
-    env = embedded._load_simple_env(path)
-    assert env["HINDSIGHT_API_LLM_MODEL"] == "gpt"  # the rewrite
-    assert env["HINDSIGHT_EMBED_API_DATABASE_URL"] == "pg0://hindsight-embed-my-team"  # the pin
-    assert env["HINDSIGHT_API_PORT"] == "9100"
-
-
-def _closed_url() -> str:
-    """A local URL where nothing listens: the port was bound and released."""
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    return f"http://127.0.0.1:{port}"
-
-
-@contextlib.contextmanager
-def _health_server(delay: float = 0.0, body: bytes = b'{"status": "healthy", "database": "connected"}'):
-    """A local daemon stand-in that answers /health with 200 and *body* after *delay* seconds."""
-
-    class Health(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            time.sleep(delay)
-            self.send_response(200 if self.path == "/health" else 404)
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *_args):
-            pass
-
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Health)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    target = hermes_env / "managed" / "my.team.env"
+    target.parent.mkdir()
+    target.write_text("HINDSIGHT_API_PORT=9100\n", encoding="utf-8")
+    path = _profile_with_database(hermes_env, "")
+    path.unlink()
+    path.symlink_to(target)
+    path.parent.chmod(0o555)
     try:
-        yield f"http://127.0.0.1:{server.server_address[1]}"
+        assert _start(monkeypatch)["HINDSIGHT_EMBED_API_DATABASE_URL"] == _OWN
     finally:
-        server.shutdown()
-        server.server_close()
+        path.parent.chmod(0o755)
+    assert path.is_symlink()
+    assert target.read_text(encoding="utf-8") == "HINDSIGHT_API_PORT=9100\n"
+    assert sorted(p.name for p in path.parent.iterdir()) == [path.name]
 
 
-@pytest.mark.parametrize("answers", [True, False])
-def test_a_daemon_the_short_probe_missed_is_reused_only_when_it_answers_a_longer_probe(
-    monkeypatch, hermes_env, answers
-):
-    """is_running is a 2 s probe: when the pin cannot be written, a daemon that answers the longer, non-starting
-    health probe is reused as it is and nothing starts; a daemon that does not answer keeps the failure fatal."""
+def test_an_editor_save_during_a_start_is_kept(monkeypatch, hermes_env):
+    """An editor that takes no lock of ours (the hindsight-embed control center) saves while Hermes starts the
+    daemon: nothing in the start writes the file, so the save stands."""
     monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", _OTHER_URL)
-    for var in ("NO_PROXY", "no_proxy"):
-        monkeypatch.delenv(var, raising=False)  # else the proxy half below proves nothing
-    monkeypatch.setenv("HTTP_PROXY", _closed_url())  # a proxy must not answer for the local daemon
     path = _profile_with_database(hermes_env, "HINDSIGHT_API_PORT=9100\n")
-    started = []
+    saved = f"HINDSIGHT_API_PORT=9100\nHINDSIGHT_EMBED_API_DATABASE_URL={_OTHER_URL}\n"
 
-    def refuse(*_args):
-        raise PermissionError("read-only")
+    def editor_saves_during_launch(config, profile):
+        path.write_text(saved, encoding="utf-8")
+        return True
 
-    monkeypatch.setattr(embedded.os, "replace", refuse)
-    monkeypatch.setattr(embedded, "_embed_scrubs_parent_env", lambda: True)
-    with _health_server(delay=0.3) as live:
-        url = live if answers else _closed_url()
-        manager = SimpleNamespace(
-            get_database_url=_PIN_MANAGER.get_database_url,
-            is_running=lambda profile: False,  # every short probe misses
-            ensure_running=lambda config, profile: started.append(profile) or True,
-            get_url=lambda profile: url,
-        )
-        monkeypatch.setitem(sys.modules, "hindsight_embed", SimpleNamespace(get_embed_manager=lambda: manager))
-        if answers:
-            assert embedded._start_daemon({}, "my.team") == url
-        else:
-            with pytest.raises(PermissionError):
-                embedded._start_daemon({}, "my.team")
-
-    assert started == []
-    assert path.read_text(encoding="utf-8") == "HINDSIGHT_API_PORT=9100\n"
+    _start(monkeypatch, ensure_running=editor_saves_during_launch)
+    assert path.read_text(encoding="utf-8") == saved
 
 
 def test_a_rewrite_keeps_values_it_does_not_own_as_written(hermes_env):
@@ -619,48 +538,34 @@ def test_a_rewrite_keeps_values_it_does_not_own_as_written(hermes_env):
     assert embedded._load_simple_env(path)["HINDSIGHT_API_TENANT_API_KEY"] == '"t"'
 
 
-def test_a_pin_waits_for_the_embed_registration_of_a_running_daemon(monkeypatch, hermes_env):
-    """hindsight-embed rewrites the profile env from a snapshot when it registers a running daemon's profile.
-    A second start whose short probe missed that daemon must not pin in between, or the rewrite drops the pin."""
-    monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", _OTHER_URL)
-    path = _profile_with_database(hermes_env, "HINDSIGHT_API_PORT=9100\n")
-    registering, go = threading.Event(), threading.Event()
+def _run_embedded_setup(monkeypatch, hermes_home):
+    from hindsight_hermes import setup
 
-    def register(config, profile):  # what ensure_running does for a daemon it finds running
-        snapshot = path.read_text(encoding="utf-8")
-        registering.set()
-        assert go.wait(5), "the test never released the registration"
-        path.write_text(snapshot, encoding="utf-8")
-        return True
-
-    def manager(running):
-        return SimpleNamespace(
-            get_database_url=_PIN_MANAGER.get_database_url,
-            is_running=lambda profile: running,
-            ensure_running=register,
-            get_url=lambda profile: "http://127.0.0.1:54321",
-        )
-
-    monkeypatch.setattr(embedded, "_embed_scrubs_parent_env", lambda: True)
-    errors = []
-    monkeypatch.setitem(sys.modules, "hindsight_embed", SimpleNamespace(get_embed_manager=lambda: manager(True)))
-    reuse = _in_thread(lambda: embedded._start_daemon({}, "my.team"), errors)
-    assert registering.wait(5)
-    missed = manager(False)
-    pin = _in_thread(lambda: embedded._keep_profile_database(missed, "my.team"), errors)
-    pin.join(0.5)
-    go.set()
-    reuse.join(5)
-    pin.join(5)
-
-    assert errors == []
-    assert embedded._load_simple_env(path)["HINDSIGHT_EMBED_API_DATABASE_URL"] == "pg0://hindsight-embed-my-team"
+    choices = iter(["local_embedded", "openai"])
+    monkeypatch.setattr(setup, "_select", lambda *a, **k: next(choices))
+    monkeypatch.setattr(setup, "_secret_prompt", lambda label: "")  # blank: keep the saved key
+    monkeypatch.setattr(setup, "_check_mode_dependencies", lambda mode: None)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "")
+    provider = SimpleNamespace(_config={"profile": "hermes"}, save_config=lambda *a, **k: None)
+    setup.run_setup(provider, str(hermes_home), {"memory": {}})
 
 
-@pytest.mark.parametrize("body", [b"ok", b'{"status": "healthy", "database": "disconnected"}', b"[]"])
-def test_the_longer_probe_accepts_only_a_hindsight_health_answer(body):
-    """Any 200 on the port is not the daemon: only Hindsight's healthy, connected payload counts."""
-    with _health_server(body=body) as url:
-        assert embedded._daemon_answers(url) is False
-    with _health_server() as url:
-        assert embedded._daemon_answers(url) is True
+@pytest.mark.parametrize("saved_in", ["hermes", "profile"])
+def test_setup_keeps_a_saved_llm_key_as_written(monkeypatch, hermes_env, saved_in):
+    """A key that itself starts and ends with a quote, kept through a blank prompt: decoding and saving it back
+    would strip a layer the next reader strips again, and the daemon would get a different key."""
+    line = """'"k"'"""
+    hermes_env_file = hermes_env / ".env"
+    profile = embedded._embedded_profile_env_path({"profile": "hermes"})
+    profile.parent.mkdir(parents=True, exist_ok=True)
+    if saved_in == "hermes":
+        hermes_env_file.write_text(f"HINDSIGHT_LLM_API_KEY={line}\n", encoding="utf-8")
+    else:
+        profile.write_text(f"HINDSIGHT_API_LLM_API_KEY={line}\n", encoding="utf-8")
+
+    _run_embedded_setup(monkeypatch, hermes_env)
+
+    assert f"HINDSIGHT_API_LLM_API_KEY={line}\n" in profile.read_text(encoding="utf-8")
+    assert embedded._load_simple_env(profile)["HINDSIGHT_API_LLM_API_KEY"] == '"k"'
+    if saved_in == "hermes":
+        assert f"HINDSIGHT_LLM_API_KEY={line}\n" in hermes_env_file.read_text(encoding="utf-8")
