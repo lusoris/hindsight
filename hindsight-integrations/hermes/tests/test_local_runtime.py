@@ -547,14 +547,15 @@ def _closed_url() -> str:
 
 
 @contextlib.contextmanager
-def _health_server(delay: float = 0.0):
-    """A local daemon stand-in that answers /health with 200 after *delay* seconds."""
+def _health_server(delay: float = 0.0, body: bytes = b'{"status": "healthy", "database": "connected"}'):
+    """A local daemon stand-in that answers /health with 200 and *body* after *delay* seconds."""
 
     class Health(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             time.sleep(delay)
             self.send_response(200 if self.path == "/health" else 404)
             self.end_headers()
+            self.wfile.write(body)
 
         def log_message(self, *_args):
             pass
@@ -576,6 +577,8 @@ def test_a_daemon_the_short_probe_missed_is_reused_only_when_it_answers_a_longer
     """is_running is a 2 s probe: when the pin cannot be written, a daemon that answers the longer, non-starting
     health probe is reused as it is and nothing starts; a daemon that does not answer keeps the failure fatal."""
     monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", _OTHER_URL)
+    for var in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(var, raising=False)  # else the proxy half below proves nothing
     monkeypatch.setenv("HTTP_PROXY", _closed_url())  # a proxy must not answer for the local daemon
     path = _profile_with_database(hermes_env, "HINDSIGHT_API_PORT=9100\n")
     started = []
@@ -652,3 +655,12 @@ def test_a_pin_waits_for_the_embed_registration_of_a_running_daemon(monkeypatch,
 
     assert errors == []
     assert embedded._load_simple_env(path)["HINDSIGHT_EMBED_API_DATABASE_URL"] == "pg0://hindsight-embed-my-team"
+
+
+@pytest.mark.parametrize("body", [b"ok", b'{"status": "healthy", "database": "disconnected"}', b"[]"])
+def test_the_longer_probe_accepts_only_a_hindsight_health_answer(body):
+    """Any 200 on the port is not the daemon: only Hindsight's healthy, connected payload counts."""
+    with _health_server(body=body) as url:
+        assert embedded._daemon_answers(url) is False
+    with _health_server() as url:
+        assert embedded._daemon_answers(url) is True

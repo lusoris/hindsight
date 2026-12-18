@@ -323,15 +323,20 @@ _REUSE_PROBE_TIMEOUT = 10.0
 
 
 def _daemon_answers(url: str) -> bool:
-    """Whether a daemon answers ``/health`` at *url* within the long probe budget. Starts nothing.
+    """Whether a Hindsight daemon answers ``/health`` at *url* within the long probe budget. Starts nothing.
 
-    Proxies are off: a proxy from the environment must not answer for a local daemon."""
+    The answer must be Hindsight's own (``status`` healthy, ``database`` connected, as hindsight-embed checks
+    in ``_port_health_ok``), not any 200 from whatever holds the port. Proxies are off: a proxy from the
+    environment must not answer for a local daemon."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(f"{url}/health", timeout=_REUSE_PROBE_TIMEOUT) as response:
-            return response.status == 200
+            if response.status != 200:
+                return False
+            health = json.loads(response.read())
     except (OSError, ValueError):
         return False
+    return isinstance(health, dict) and health.get("status") == "healthy" and health.get("database") == "connected"
 
 
 def _start_daemon(config: dict[str, str], profile: str) -> str:
