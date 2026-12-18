@@ -85,11 +85,13 @@ def _env_value(value: str) -> str:
 
     The reader drops one pair of matching surrounding quotes, as dotenv does, so a
     value that itself starts and ends with the same quote (a key such as ``'abc'``)
-    would lose them on every rewrite. Wrap such a value in one more pair; any other
-    value is written as is.
+    would lose them on every rewrite. Wrap such a value in one more pair of the other
+    quote, which dotenv also reads back as the value (``"'abc'"`` and ``'"abc"'``);
+    any other value is written as is.
     """
     if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-        return f'"{value}"'
+        wrap = "'" if value[0] == '"' else '"'
+        return f"{wrap}{value}{wrap}"
     return value
 
 

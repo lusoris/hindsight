@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from hindsight_embed.env_template import _render_minimal, load_template, render_config
+from hindsight_embed.env_template import _env_value, _render_minimal, load_template, render_config
 from hindsight_embed.profile_manager import parse_env_file
 
 
@@ -134,3 +134,10 @@ def test_values_read_back_unchanged(tmp_path, render, value):
     path = tmp_path / "profile.env"
     path.write_text(render(values), encoding="utf-8")
     assert parse_env_file(path) == values
+
+
+def test_a_quoted_value_is_wrapped_in_the_other_quote():
+    """The opposite quote keeps the line one dotenv also reads back: ``""abc""`` would not be."""
+    assert _env_value('"abc"') == "'\"abc\"'"
+    assert _env_value("'abc'") == "\"'abc'\""
+    assert _env_value("abc") == "abc"
