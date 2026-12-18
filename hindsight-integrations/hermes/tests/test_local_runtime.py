@@ -68,6 +68,9 @@ def _fake_embed_module(monkeypatch, *, running=True, url="http://127.0.0.1:54321
         def is_running(self, profile):
             return running
 
+        def get_database_url(self, profile):
+            return "pg0://hindsight-embed-" + profile
+
         def stop(self, profile):
             calls["stop"] = profile
             return True
@@ -84,7 +87,7 @@ def _fake_embed_module(monkeypatch, *, running=True, url="http://127.0.0.1:54321
     return calls
 
 
-def test_starting_the_daemon_passes_the_config_through_and_returns_its_url(monkeypatch):
+def test_starting_the_daemon_passes_the_config_through_and_returns_its_url(monkeypatch, hermes_env):
     calls = _fake_embed_module(monkeypatch)
     config = {"HINDSIGHT_API_LLM_PROVIDER": "ollama", "HINDSIGHT_API_LLM_MODEL": "gemma3:12b"}
 
@@ -95,13 +98,13 @@ def test_starting_the_daemon_passes_the_config_through_and_returns_its_url(monke
     assert calls["get_url"] == "hermes"
 
 
-def test_a_daemon_that_will_not_start_raises_naming_the_profile(monkeypatch):
+def test_a_daemon_that_will_not_start_raises_naming_the_profile(monkeypatch, hermes_env):
     _fake_embed_module(monkeypatch, running=False)
     with pytest.raises(RuntimeError, match="hermes"):
         embedded._start_daemon({}, "hermes")
 
 
-def test_daemon_status_and_stop_never_raise(monkeypatch):
+def test_daemon_status_and_stop_never_raise(monkeypatch, hermes_env):
     calls = _fake_embed_module(monkeypatch)
     assert embedded._daemon_is_running("hermes") is True
     assert embedded._stop_daemon("hermes") is True
@@ -366,18 +369,19 @@ def _profile_with_database(tmp_path, env_text: str, *, has_database: bool = True
     return path
 
 
-def _run_start(monkeypatch, path):
+def _run_start(monkeypatch, path, *, running=False):
     """Start the daemon through a fake manager; return the profile env it would have read at boot."""
     seen = []
     manager = SimpleNamespace(
         get_database_url=lambda profile: "pg0://hindsight-embed-" + profile.replace(".", "-"),
+        is_running=lambda profile: running,
         ensure_running=lambda config, profile: seen.append(path.read_text(encoding="utf-8")) or True,
         get_url=lambda profile: "http://127.0.0.1:54321",
     )
     monkeypatch.setitem(sys.modules, "hindsight_embed", SimpleNamespace(get_embed_manager=lambda: manager))
     monkeypatch.setattr(embedded, "_embed_scrubs_parent_env", lambda: True)
     embedded._start_daemon({}, "my.team")
-    return seen[0]
+    return seen[0] if seen else path.read_text(encoding="utf-8")
 
 
 _OWN_DATABASE = "HINDSIGHT_EMBED_API_DATABASE_URL=pg0://hindsight-embed-my-team\n"
@@ -413,6 +417,9 @@ def test_an_existing_profile_keeps_its_database_when_an_api_url_is_set(monkeypat
         (f"HINDSIGHT_EMBED_API_DATABASE_URL={_OTHER_URL}\n", {"HINDSIGHT_API_DATABASE_URL": _OTHER_URL}, True),
         ("", {"HINDSIGHT_EMBED_API_DATABASE_URL": _OTHER_URL, "HINDSIGHT_API_DATABASE_URL": _OTHER_URL}, True),
         ("HINDSIGHT_API_DATABASE_URL=pg0://hindsight-embed-my-team\n", {}, True),  # already its own
+        # Chosen with the forms the daemon parser accepts.
+        (f"export HINDSIGHT_EMBED_API_DATABASE_URL={_OTHER_URL}\n", {"HINDSIGHT_API_DATABASE_URL": _OTHER_URL}, True),
+        (f'HINDSIGHT_EMBED_API_DATABASE_URL="{_OTHER_URL}"\n', {"HINDSIGHT_API_DATABASE_URL": _OTHER_URL}, True),
     ],
 )
 def test_a_chosen_database_is_left_alone(monkeypatch, hermes_env, text, process, has_database):
@@ -433,4 +440,37 @@ def test_the_daemon_does_not_start_when_the_database_cannot_be_pinned(monkeypatc
     with pytest.raises(PermissionError):
         _run_start(monkeypatch, path)
     assert path.read_text(encoding="utf-8") == "HINDSIGHT_API_PORT=9100\n"
+    assert [p.name for p in path.parent.iterdir()] == [path.name]
+
+
+def test_a_running_daemon_starts_even_when_the_profile_env_cannot_be_written(monkeypatch, hermes_env):
+    """The pin only matters to a daemon that boots now; a running one already serves the profile."""
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", _OTHER_URL)
+    path = _profile_with_database(hermes_env, "HINDSIGHT_API_PORT=9100\n")
+
+    def refuse(*_args):
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(embedded.os, "replace", refuse)
+    assert _run_start(monkeypatch, path, running=True) == "HINDSIGHT_API_PORT=9100\n"
+
+
+def test_two_starts_of_one_profile_in_one_process_both_pin(monkeypatch, hermes_env):
+    """A second start that writes while the first is between write and swap must not take its temp file."""
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", _OTHER_URL)
+    path = _profile_with_database(hermes_env, "HINDSIGHT_API_PORT=9100\n")
+    manager = SimpleNamespace(get_database_url=lambda profile: "pg0://hindsight-embed-" + profile.replace(".", "-"))
+    write = embedded._secure_write_profile_env
+    nested = []
+
+    def write_then_race(temp, text):
+        write(temp, text)
+        if not nested:
+            nested.append(temp)
+            embedded._keep_profile_database(manager, "my.team")
+
+    monkeypatch.setattr(embedded, "_secure_write_profile_env", write_then_race)
+    embedded._keep_profile_database(manager, "my.team")
+
+    assert path.read_text(encoding="utf-8") == f"HINDSIGHT_API_PORT=9100\n{_OWN_DATABASE}"
     assert [p.name for p in path.parent.iterdir()] == [path.name]

@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -252,7 +253,7 @@ def _keep_profile_database(manager: Any, profile: str) -> None:
         text += "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
     # Swap a finished file in: a reader must never see the env half written.
-    temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    temp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
     try:
         _secure_write_profile_env(temp, f"{text}{_EMBED_DATABASE_URL}={own}\n")
         os.replace(temp, path)
@@ -287,7 +288,9 @@ def _start_daemon(config: dict[str, str], profile: str) -> str:
     from hindsight_embed import get_embed_manager
 
     manager = get_embed_manager()
-    _keep_profile_database(manager, profile)
+    # Only a daemon that starts now reads the profile env; a running one keeps serving as it is.
+    if not manager.is_running(profile):
+        _keep_profile_database(manager, profile)
     if _embed_scrubs_parent_env():
         started = manager.ensure_running(config, profile)
     else:
@@ -321,16 +324,25 @@ def _daemon_is_running(profile: str) -> bool:
 
 
 def _load_simple_env(path) -> dict[str, str]:
-    """Parse a KEY=VALUE env file (comments/blank lines ignored). utf-8-sig: also used
-    on the Hermes .env during post_setup, where a Notepad BOM would stick to the first key."""
+    """Parse a KEY=VALUE env file the way the daemon does (``hindsight_embed.profile_manager.parse_env_file``):
+    comments and blank lines skipped, ``export KEY=value`` accepted, one pair of matching surrounding quotes
+    dropped, the last assignment of a key kept. utf-8-sig: also used on the Hermes .env during post_setup,
+    where a Notepad BOM would stick to the first key."""
     if not path.exists():
         return {}
-    pairs = (
-        line.split("=", 1)
-        for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
-        if line and not line.startswith("#") and "=" in line
-    )
-    return {key.strip(): value.strip() for key, value in pairs}
+    env: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        line = raw.strip()
+        if line.startswith("export "):
+            line = line[len("export ") :]
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        env[key.strip()] = value
+    return env
 
 
 def _embedded_profile_env_path(config: dict[str, Any]) -> Path:
