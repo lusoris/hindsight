@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import os
+import subprocess
 import sys
 import urllib.error
 from dataclasses import dataclass
@@ -89,7 +91,9 @@ def test_a_trigger_naming_a_fixed_version_passes(tmp_path: Path, trigger: str) -
     assert result.errors == []
 
 
-@pytest.mark.parametrize("trigger", ["filelock>=14.0.9", "filelock>=4.0.90", "filelock>=4.0.9-rc1", "4.0.9.1"])
+@pytest.mark.parametrize(
+    "trigger", ["filelock>=14.0.9", "filelock>=4.0.90", "filelock>=4.0.9-rc1", "4.0.9.1", "0.4.0.9"]
+)
 def test_a_longer_version_does_not_count_as_the_fixed_one(tmp_path: Path, trigger: str) -> None:
     path = _exceptions(tmp_path, ("GHSA-a", f"capped. Trigger: {trigger}"))
     result = _check(path, {"GHSA-a": _record(["4.0.9"])})
@@ -114,27 +118,82 @@ def test_an_id_osv_does_not_serve_is_listed_not_passed_silently(tmp_path: Path) 
     assert result.errors == [] and result.unchecked == [f"{path}: GHSA-a"]
 
 
-def test_fetch_maps_404_to_none_and_raises_on_other_failures(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fail(code: int):
-        def urlopen(url, timeout):
-            raise urllib.error.HTTPError(url, code, "x", {}, io.BytesIO())
+class _FakeResponse(io.BytesIO):
+    def __enter__(self) -> _FakeResponse:
+        return self
 
-        return urlopen
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
-    monkeypatch.setattr(check_mod.urllib.request, "urlopen", fail(404))
+
+def _urlopen(*outcomes: int | str) -> list[str]:
+    """A urlopen that answers each call with the next outcome: an HTTP status to raise,
+    "drop" for a URLError, or "ok" for a record. Returns the list of URLs it was called with."""
+    calls: list[str] = []
+    pending = list(outcomes)
+
+    def urlopen(url: str, timeout: float) -> _FakeResponse:
+        calls.append(url)
+        outcome = pending.pop(0)
+        if outcome == "ok":
+            return _FakeResponse(b'{"affected": []}')
+        if outcome == "drop":
+            raise urllib.error.URLError("connection reset")
+        raise urllib.error.HTTPError(url, int(outcome), "x", {}, io.BytesIO())
+
+    urlopen.calls = calls  # type: ignore[attr-defined]
+    return urlopen  # type: ignore[return-value]
+
+
+@pytest.fixture
+def no_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(check_mod.time, "sleep", lambda seconds: None)
+
+
+def test_fetch_maps_404_to_none(monkeypatch: pytest.MonkeyPatch, no_sleep: None) -> None:
+    monkeypatch.setattr(check_mod.urllib.request, "urlopen", _urlopen(404))
     assert check_mod.fetch_osv("GHSA-a") is None
-    monkeypatch.setattr(check_mod.urllib.request, "urlopen", fail(503))
-    with pytest.raises(urllib.error.HTTPError):
+
+
+@pytest.mark.parametrize("first", [429, 503, "drop"])
+def test_fetch_retries_a_transient_failure(monkeypatch: pytest.MonkeyPatch, no_sleep: None, first: int | str) -> None:
+    opener = _urlopen(first, "ok")
+    monkeypatch.setattr(check_mod.urllib.request, "urlopen", opener)
+    assert check_mod.fetch_osv("GHSA-a") == {"affected": []}
+    assert len(opener.calls) == 2
+
+
+def test_fetch_gives_up_after_the_last_attempt_naming_the_id(monkeypatch: pytest.MonkeyPatch, no_sleep: None) -> None:
+    opener = _urlopen(*[503] * check_mod.FETCH_ATTEMPTS)
+    monkeypatch.setattr(check_mod.urllib.request, "urlopen", opener)
+    with pytest.raises(RuntimeError, match="GHSA-a.*HTTP 503"):
         check_mod.fetch_osv("GHSA-a")
+    assert len(opener.calls) == check_mod.FETCH_ATTEMPTS
 
 
-def test_main_fails_with_osv_api_and_passes_without(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    path = _exceptions(tmp_path, ("GHSA-a", "capped. Trigger: filelock>=4.2.1."))
-    monkeypatch.setattr(check_mod, "fetch_osv", lambda vid: _record(["4.0.9"]))
-    monkeypatch.setattr(sys, "argv", ["check-osv-config.py", str(path)])
-    assert check_mod.main() == 0
-    monkeypatch.setattr(sys, "argv", ["check-osv-config.py", "--osv-api", str(path)])
-    assert check_mod.main() == 1
-    assert "names none of the fixed versions 4.0.9" in capsys.readouterr().err
+def test_fetch_does_not_retry_a_client_error(monkeypatch: pytest.MonkeyPatch, no_sleep: None) -> None:
+    opener = _urlopen(400)
+    monkeypatch.setattr(check_mod.urllib.request, "urlopen", opener)
+    with pytest.raises(RuntimeError, match="HTTP 400"):
+        check_mod.fetch_osv("GHSA-a")
+    assert len(opener.calls) == 1
+
+
+def test_the_wrapper_runs_offline_without_the_flag() -> None:
+    """Local hooks run the wrapper with no CHECK_OSV_API: the flag array is empty, and the
+    run must neither need the network nor abort on that empty array under set -u."""
+    env = {k: v for k, v in os.environ.items() if k != "CHECK_OSV_API"}
+    run = subprocess.run(
+        ["bash", "scripts/check-osv-config.sh"], cwd=REPO_ROOT, env=env, capture_output=True, text=True
+    )
+    assert run.returncode == 0, run.stderr
+    assert "OSV does not serve" not in run.stdout + run.stderr
+
+
+def test_the_wrapper_expands_the_flags_safely_for_old_bash() -> None:
+    """bash before 4.4 (macOS ships 3.2) aborts on "${flags[@]}" when the array is empty
+    under set -u; the ${flags[@]+...} form expands to nothing instead. No bash 3.2 here to
+    run it, so pin the form."""
+    script = (REPO_ROOT / "scripts" / "check-osv-config.sh").read_text()
+    line = next(ln for ln in script.splitlines() if "xargs -0" in ln)
+    assert line.rstrip().endswith('${flags[@]+"${flags[@]}"}')

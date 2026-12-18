@@ -29,7 +29,9 @@ if [[ $# -eq 0 ]]; then
     if [[ "${CHECK_OSV_API:-0}" == 1 ]]; then
         flags=(--osv-api)
     fi
-    git ls-files -z -- osv-scanner.toml '**/osv-scanner.toml' | xargs -0 "$python" scripts/check-osv-config.py "${flags[@]}"
+    # ${flags[@]+...} rather than "${flags[@]}": bash before 4.4 (macOS ships
+    # 3.2) aborts on an empty array expanded under set -u.
+    git ls-files -z -- osv-scanner.toml '**/osv-scanner.toml' | xargs -0 "$python" scripts/check-osv-config.py ${flags[@]+"${flags[@]}"}
 else
     # --no-renames lists a renamed file under both names. pipefail turns a
     # failed diff into a failed check instead of an empty, passing list.

@@ -46,6 +46,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -124,17 +125,30 @@ def check_file(path: Path) -> list[str]:
 
 OSV_VULN_URL = "https://api.osv.dev/v1/vulns/{}"
 # Fetches one OSV record by id; None when OSV does not serve that id.
-Fetch = Callable[[str], "dict | None"]
+Fetch = Callable[[str], dict | None]
+
+
+# A 429, a 5xx or a dropped connection is retried, so one OSV hiccup does not
+# turn the daily scheduled scan red; a 404 means OSV does not serve the id.
+FETCH_ATTEMPTS = 3
+FETCH_BACKOFF_SECONDS = 2.0
 
 
 def fetch_osv(vid: str) -> dict | None:
-    try:
-        with urllib.request.urlopen(OSV_VULN_URL.format(vid), timeout=30) as response:
-            return json.load(response)
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            return None
-        raise
+    for attempt in range(1, FETCH_ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(OSV_VULN_URL.format(vid), timeout=30) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            if exc.code != 429 and exc.code < 500 or attempt == FETCH_ATTEMPTS:
+                raise RuntimeError(f"OSV lookup of {vid} failed: HTTP {exc.code}") from exc
+        except urllib.error.URLError as exc:  # also covers timeouts and TLS errors
+            if attempt == FETCH_ATTEMPTS:
+                raise RuntimeError(f"OSV lookup of {vid} failed: {exc.reason}") from exc
+        time.sleep(FETCH_BACKOFF_SECONDS * attempt)
+    raise AssertionError("unreachable")
 
 
 def fixed_versions(record: dict) -> set[str]:
