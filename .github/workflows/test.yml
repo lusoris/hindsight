@@ -920,6 +920,13 @@ jobs:
       working-directory: ./hindsight-integrations/eliza
       run: npm run build
 
+    - name: Type-check and test with @elizaos/core 1.7.2
+      working-directory: ./hindsight-integrations/eliza
+      run: |
+        npm install --no-save --ignore-scripts @elizaos/core@1.7.2
+        npx tsc --noEmit -p .
+        npm test
+
   test-eve-integration:
     needs: [detect-changes]
     if: >-

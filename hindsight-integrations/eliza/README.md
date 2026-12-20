@@ -15,7 +15,7 @@ Both are enabled by default, layer on top of elizaOS's existing memory, and fail
 npm install @vectorize-io/hindsight-eliza @vectorize-io/hindsight-client
 ```
 
-Requires `@elizaos/core` `^1.7.2` (peer dependency).
+Supports `@elizaos/core` 1.7.2+ in the 1.x line and 2.x starting at 2.0.5. Core 2 requires Node.js 24+ and always includes the enabled memory provider in the planning state (`alwaysInResponseState`), so recall runs on every planner turn.
 
 ## Usage
 
