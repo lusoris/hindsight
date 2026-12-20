@@ -922,6 +922,18 @@ jobs:
       working-directory: ./hindsight-integrations/eliza
       run: npm run build
 
+    - name: Set up Node.js 22 for core 1
+      uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+      with:
+        node-version: '22'  # core 1 still supports the package's engines floor
+
+    - name: Type-check and test with @elizaos/core 1.7.2
+      working-directory: ./hindsight-integrations/eliza
+      run: |
+        npm install --no-save --ignore-scripts @elizaos/core@1.7.2
+        npx tsc --noEmit -p .
+        npm test
+
   test-eve-integration:
     needs: [detect-changes]
     if: >-

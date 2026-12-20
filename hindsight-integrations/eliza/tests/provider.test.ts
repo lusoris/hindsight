@@ -18,6 +18,13 @@ describe("createHindsightProvider", () => {
     expect(typeof provider.description).toBe("string");
   });
 
+  it("recalls without a signal when core 1 omits the execution context", async () => {
+    const provider = createHindsightProvider(client, undefined);
+    await provider.get(runtime, userMessage("q"), { values: {}, data: {}, text: "" });
+    expect(client.recall).toHaveBeenCalledExactlyOnceWith(USER_ID, "q", expect.any(Object));
+    expect(vi.mocked(client.recall).mock.calls[0][2]?.signal).toBeUndefined();
+  });
+
   it("passes the turn cancellation signal to recall", async () => {
     const provider = createHindsightProvider(client, undefined);
     const { signal } = new AbortController();

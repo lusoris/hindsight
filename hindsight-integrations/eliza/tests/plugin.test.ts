@@ -1,46 +1,13 @@
-import type { IAgentRuntime, Memory, Provider, RegisteredEvaluator } from "@elizaos/core";
+import type { Memory, Provider, Validator } from "@elizaos/core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  type createHindsightEvaluator,
   createHindsightPlugin,
   type HindsightClient,
-  type RecallResponse,
-  type RetainResponse,
 } from "../src/index.js";
+import { AGENT_ID, USER_ID, agentMessage, mockClient, runtime, userMessage } from "./helpers.js";
 
-const AGENT_ID = "00000000-0000-0000-0000-0000000000a9" as const;
-const USER_ID = "00000000-0000-0000-0000-0000000000u5" as const;
-
-function mockClient(): HindsightClient {
-  return {
-    recall: vi.fn(
-      async (): Promise<RecallResponse> => ({
-        results: [
-          { id: "1", text: "User prefers dark mode" },
-          { id: "2", text: "User lives in Berlin" },
-        ],
-      })
-    ),
-    retain: vi.fn(
-      async (bankId: string): Promise<RetainResponse> => ({
-        success: true,
-        bank_id: bankId,
-        items_count: 1,
-        async: true,
-      })
-    ),
-  };
-}
-
-function userMessage(text: string): Memory {
-  return {
-    entityId: USER_ID,
-    agentId: AGENT_ID,
-    roomId: "00000000-0000-0000-0000-0000000000r1",
-    content: { text },
-  } as Memory;
-}
-
-const runtime = { agentId: AGENT_ID } as IAgentRuntime;
+type RetainEvaluator = ReturnType<typeof createHindsightEvaluator>;
 
 function getProvider(plugin: ReturnType<typeof createHindsightPlugin>): Provider {
   const provider = plugin.providers?.[0];
@@ -48,14 +15,30 @@ function getProvider(plugin: ReturnType<typeof createHindsightPlugin>): Provider
   return provider;
 }
 
-function getEvaluator(plugin: ReturnType<typeof createHindsightPlugin>): RegisteredEvaluator {
+function getEvaluator(plugin: ReturnType<typeof createHindsightPlugin>) {
   const evaluator = plugin.evaluators?.[0];
   if (!evaluator) throw new Error("evaluator missing");
-  return evaluator;
+  // Plugin exposes only the installed core's contract, but the evaluator implements both.
+  return evaluator as typeof evaluator & RetainEvaluator;
+}
+
+async function runCore1Evaluator(
+  evaluator: { validate: Validator; handler: RetainEvaluator["handler"] },
+  message: Memory,
+  responses?: Memory[]
+) {
+  const state = { values: {}, data: {}, text: "" };
+  if (!(await evaluator.validate(runtime, message, state))) return;
+  const callback = vi.fn(async () => []);
+  await evaluator.handler(runtime, message, state, {}, callback, responses);
 }
 
 // Core 2 runs deterministic evaluators without asking a model for output.
-async function runEvaluator(evaluator: RegisteredEvaluator, message: Memory, responses?: Memory[]) {
+async function runCore2Evaluator(
+  evaluator: ReturnType<typeof getEvaluator>,
+  message: Memory,
+  responses?: Memory[]
+) {
   const context = {
     runtime,
     message,
@@ -64,9 +47,9 @@ async function runEvaluator(evaluator: RegisteredEvaluator, message: Memory, res
     prepared: undefined,
   };
   if (!(await evaluator.shouldRun(context))) return;
-  const output = evaluator.resolveOutput!(context);
+  const output = evaluator.resolveOutput(context);
   expect(output).toBeDefined();
-  for (const processor of evaluator.processors!) {
+  for (const processor of evaluator.processors) {
     await processor.process({ ...context, output, evaluatorName: evaluator.name });
   }
 }
@@ -169,11 +152,67 @@ describe("createHindsightPlugin", () => {
     });
   });
 
+  it("retains the same user turn exactly once on each core", async () => {
+    const message = userMessage("hello");
+    const core1 = mockClient();
+    const core2 = mockClient();
+
+    await runCore1Evaluator(getEvaluator(createHindsightPlugin({ client: core1 })), message);
+    await runCore2Evaluator(getEvaluator(createHindsightPlugin({ client: core2 })), message);
+
+    expect(core1.retain).toHaveBeenCalledExactlyOnceWith(USER_ID, "hello", expect.any(Object));
+    expect(core2.retain).toHaveBeenCalledExactlyOnceWith(USER_ID, "hello", expect.any(Object));
+  });
+
+  describe("core 1 retain evaluator", () => {
+    it("retains only the incoming user message by default", async () => {
+      const evaluator = getEvaluator(createHindsightPlugin({ client }));
+      await runCore1Evaluator(evaluator, userMessage("hello"), [agentMessage("answer")]);
+      expect(client.retain).toHaveBeenCalledExactlyOnceWith(USER_ID, "hello", expect.any(Object));
+    });
+
+    it("skips the agent's own message by default", async () => {
+      const evaluator = getEvaluator(createHindsightPlugin({ client }));
+      await runCore1Evaluator(evaluator, agentMessage("my reply"));
+      expect(client.retain).not.toHaveBeenCalled();
+    });
+
+    it("retains the agent's own message when includeAgentMessages is set", async () => {
+      const evaluator = getEvaluator(
+        createHindsightPlugin({ client, retain: { includeAgentMessages: true } })
+      );
+      await runCore1Evaluator(evaluator, agentMessage("my reply"));
+      expect(client.retain).toHaveBeenCalledExactlyOnceWith(
+        AGENT_ID,
+        "my reply",
+        expect.any(Object)
+      );
+    });
+
+    it("retains replies in the user's bank when includeAgentMessages is set", async () => {
+      const evaluator = getEvaluator(
+        createHindsightPlugin({ client, retain: { includeAgentMessages: true } })
+      );
+      await runCore1Evaluator(evaluator, userMessage("hello"), [agentMessage("answer")]);
+      expect(client.retain).toHaveBeenCalledTimes(2);
+      expect(client.retain).toHaveBeenCalledWith(USER_ID, "hello", expect.any(Object));
+      expect(client.retain).toHaveBeenCalledWith(USER_ID, "answer", expect.any(Object));
+    });
+
+    it("rejects empty text in validate before calling the handler", async () => {
+      const evaluator = getEvaluator(createHindsightPlugin({ client }));
+      const handler = vi.spyOn(evaluator, "handler");
+      await runCore1Evaluator(evaluator, userMessage("   "));
+      expect(handler).not.toHaveBeenCalled();
+      expect(client.retain).not.toHaveBeenCalled();
+    });
+  });
+
   describe("core 2 retain evaluator", () => {
     it("retains the incoming user message", async () => {
       const evaluator = getEvaluator(createHindsightPlugin({ client, retain: { async: false } }));
       const message = userMessage("Remember I like dark mode");
-      await runEvaluator(evaluator, message);
+      await runCore2Evaluator(evaluator, message);
       expect(client.retain).toHaveBeenCalledWith(USER_ID, "Remember I like dark mode", {
         async: false,
         tags: undefined,
@@ -190,8 +229,8 @@ describe("createHindsightPlugin", () => {
 
     it("skips the agent's own message by default", async () => {
       const evaluator = getEvaluator(createHindsightPlugin({ client, retain: { async: false } }));
-      const agentMsg = { ...userMessage("my reply"), entityId: AGENT_ID } as Memory;
-      await runEvaluator(evaluator, agentMsg);
+      const agentMsg = agentMessage("my reply");
+      await runCore2Evaluator(evaluator, agentMsg);
       expect(client.retain).not.toHaveBeenCalled();
     });
 
@@ -200,8 +239,8 @@ describe("createHindsightPlugin", () => {
         createHindsightPlugin({ client, retain: { async: false, includeAgentMessages: true } })
       );
       const message = userMessage("hello");
-      const responses = [{ ...userMessage("agent answer"), entityId: AGENT_ID } as Memory];
-      await runEvaluator(evaluator, message, responses);
+      const responses = [agentMessage("agent answer")];
+      await runCore2Evaluator(evaluator, message, responses);
       expect(client.retain).toHaveBeenCalledTimes(2);
       expect(client.retain).toHaveBeenCalledWith(USER_ID, "hello", expect.any(Object));
       expect(client.retain).toHaveBeenCalledWith(USER_ID, "agent answer", expect.any(Object));
@@ -210,7 +249,7 @@ describe("createHindsightPlugin", () => {
     it("does not reject the turn when retain fails (async mode)", async () => {
       (client.retain as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("boom"));
       const evaluator = getEvaluator(createHindsightPlugin({ client }));
-      await expect(runEvaluator(evaluator, userMessage("hi"))).resolves.toBeUndefined();
+      await expect(runCore2Evaluator(evaluator, userMessage("hi"))).resolves.toBeUndefined();
     });
   });
 });
