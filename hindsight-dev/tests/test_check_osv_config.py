@@ -16,6 +16,7 @@ import urllib.error
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
+from unittest.mock import patch
 
 import pytest
 
@@ -69,6 +70,8 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     subprocess.run(["git", "init", "-q", root], check=True)
     (root / "nested").mkdir()
     (root / "source.py").touch()
+    (root / "nested" / "data.py").touch()
+    subprocess.run(["git", "-C", root, "add", "source.py", "nested/data.py"], check=True)
     return root
 
 
@@ -117,11 +120,23 @@ def test_evidence_stays_in_the_repository(repo: Path, name: str) -> None:
     outside = repo.parent / "outside"
     outside.touch()
     (repo / "link").symlink_to(outside)
+    subprocess.run(["git", "-C", repo, "add", "link"], check=True)
     if name == "absolute":
         name = str(repo / "source.py")
     path = _exceptions(repo / "nested", ("GHSA-a", f"Evidence: {name}. Trigger: a fix."))
     errors = check_mod.check_file(path)
     assert len(errors) == 1 and name in errors[0]
+
+
+@pytest.mark.parametrize("name", [".", "./.", ".git", ".git/HEAD", "untracked.py", "node_modules", "node_modules/x"])
+def test_evidence_requires_a_tracked_path(repo: Path, name: str) -> None:
+    (repo / "untracked.py").touch()
+    (repo / ".gitignore").write_text("node_modules/\n")
+    (repo / "node_modules").mkdir()
+    (repo / "node_modules" / "x").touch()
+    path = _exceptions(repo / "nested", ("GHSA-a", f"Evidence: {name}. Trigger: a fix."))
+    errors = check_mod.check_file(path)
+    assert len(errors) == 1 and repr(name) in errors[0]
 
 
 def test_evidence_uses_the_configs_git_root(repo: Path) -> None:
@@ -130,11 +145,29 @@ def test_evidence_uses_the_configs_git_root(repo: Path) -> None:
     assert check_mod.check_file(path.relative_to(Path.cwd())) == []
 
 
+def test_evidence_reads_the_index_once_per_root(repo: Path) -> None:
+    entry = ("GHSA-a", "Evidence: source.py; nested; nested/data.py. Trigger: a fix.")
+    paths = [_exceptions(repo, entry), _exceptions(repo / "nested", entry)]
+    with patch.object(subprocess, "check_output", wraps=subprocess.check_output) as git:
+        for path in paths:
+            assert check_mod.check_file(path) == []
+        git.assert_called_once()
+
+
+def test_evidence_fails_if_git_cannot_read_the_index(repo: Path) -> None:
+    path = _exceptions(repo / "nested", ("GHSA-a", "Evidence: source.py. Trigger: a fix."))
+    with patch.object(subprocess, "check_output", side_effect=subprocess.CalledProcessError(1, "git")):
+        errors = check_mod.check_file(path)
+    assert len(errors) == 1 and "cannot list tracked" in errors[0]
+
+
 def test_evidence_resolves_inside_a_git_hook(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # A pre-commit hook runs with GIT_DIR set; git then reports the current directory as the
     # work tree, which once made every evidence path look missing during commit.
     _exceptions(repo / "nested", ("GHSA-a", "Evidence: source.py. Trigger: a fix."))
     monkeypatch.setenv("GIT_DIR", str(repo / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(repo / "nested"))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(repo / "alternate-index"))
     monkeypatch.chdir(repo / "nested")
     assert check_mod.check_file(Path("osv-scanner.toml")) == []
 

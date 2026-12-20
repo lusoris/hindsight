@@ -10,9 +10,13 @@ requires:
 - only the keys listed below (allow-list, not a deny-list);
 - id, ignoreUntil (a date) and reason on every [[IgnoredVulns]] entry, with the
   reason naming its exception category;
-- exactly one "Evidence: " clause before ". Trigger:" in each reason, listing
-  existing repository-root-relative files or directories separated by "; ",
-  each optionally followed by a space and explanatory text;
+- one "Evidence: " clause preceded by a space and ending at ". Trigger:".
+  A second "Evidence:" anywhere in the reason is invalid. Separate items with
+  "; " and put any explanation after a space. Only the first token of each
+  item is checked. It must name an existing tracked file or a directory
+  containing a tracked file, relative to the nearest directory with a .git
+  entry at or above the TOML file. The root itself and paths containing a
+  .git component are invalid. Commands in the explanation are never rerun;
 - no id listed twice in one file;
 - a lockfile next to it, since osv-scanner applies the file only to lockfiles in
   its own directory (the gate passes no --config).
@@ -48,11 +52,13 @@ import datetime
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from functools import cache
 from pathlib import Path
 
 # isort: split
@@ -98,6 +104,16 @@ def check_changed(paths: list[str]) -> int:
     return 1
 
 
+@cache
+def tracked_paths(root: Path) -> tuple[set[Path], set[Path]]:
+    """Read each repository's index once, independent of the invoking hook."""
+    env = {k: v for k, v in os.environ.items() if k not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"}}
+    output = subprocess.check_output(["git", "-C", root, "ls-files", "-z"], env=env)
+    files = {Path(os.fsdecode(name)) for name in output.split(b"\0") if name}
+    directories = {parent for path in files for parent in path.parents if parent.parts}
+    return files, directories
+
+
 def check_evidence(reason: str, root: Path, where: str) -> list[str]:
     before, marker, rest = reason.partition("Evidence: ")
     if not marker or reason.count("Evidence:") != 1 or not before.endswith(" ") or "Trigger:" in before:
@@ -106,24 +122,33 @@ def check_evidence(reason: str, root: Path, where: str) -> list[str]:
     if not trigger:
         return [f"{where}: Evidence: clause must end with '. Trigger:'"]
 
-    errors = []
-    for item in evidence.split("; "):
-        name = item.partition(" ")[0]
-        if not name:
-            errors.append(f"{where}: Evidence: item must start with a repository path")
-            continue
-        path = Path(name)
-        if path.is_absolute() or ".." in path.parts:
-            errors.append(f"{where}: Evidence: path {name!r} must be relative to the repository root")
-            continue
-        try:
-            target = (root / path).resolve(strict=True)
-        except (OSError, RuntimeError, ValueError):
-            errors.append(f"{where}: Evidence: path {name!r} does not exist or cannot be resolved")
-            continue
-        if not target.is_relative_to(root) or not (target.is_file() or target.is_dir()):
-            errors.append(f"{where}: Evidence: path {name!r} must be a file or directory in the repository")
-    return errors
+    try:
+        files, directories = tracked_paths(root)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        return [f"{where}: cannot list tracked Evidence: paths in {root} ({exc})"]
+
+    problems = (evidence_item_problem(item.partition(" ")[0], root, files, directories) for item in evidence.split("; "))
+    return [f"{where}: Evidence: {problem}" for problem in problems if problem]
+
+
+def evidence_item_problem(name: str, root: Path, files: set[Path], directories: set[Path]) -> str | None:
+    """Why one evidence path is refused, or None when it names tracked repository content."""
+    if not name:
+        return "item must start with a repository path"
+    path = Path(name)
+    if path.is_absolute() or ".." in path.parts:
+        return f"path {name!r} must be relative to the repository root"
+    try:
+        target = (root / path).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return f"path {name!r} does not exist or cannot be resolved"
+    if not target.is_relative_to(root) or not (target.is_file() or target.is_dir()):
+        return f"path {name!r} must be a file or directory in the repository"
+    if target == root or ".git" in path.parts or ".git" in target.relative_to(root).parts:
+        return f"path {name!r} must not name the repository root or Git metadata"
+    if path not in (directories if target.is_dir() else files):
+        return f"path {name!r} must be a tracked file or contain a tracked file"
+    return None
 
 
 def repository_root(path: Path) -> Path | None:
