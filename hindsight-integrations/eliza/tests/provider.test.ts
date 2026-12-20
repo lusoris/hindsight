@@ -14,7 +14,15 @@ describe("createHindsightProvider", () => {
     const provider = createHindsightProvider(client, undefined);
     expect(provider.name).toBe("HINDSIGHT_MEMORY");
     expect(provider.dynamic).toBe(false);
+    expect(provider.alwaysInResponseState).toBe(true);
     expect(typeof provider.description).toBe("string");
+  });
+
+  it("passes the turn cancellation signal to recall", async () => {
+    const provider = createHindsightProvider(client, undefined);
+    const { signal } = new AbortController();
+    await provider.get(runtime, userMessage("q"), {} as never, { signal });
+    expect(vi.mocked(client.recall).mock.calls[0][2]?.signal).toBe(signal);
   });
 
   it("renders the default heading above recalled memories", async () => {
