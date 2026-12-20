@@ -10,6 +10,9 @@ requires:
 - only the keys listed below (allow-list, not a deny-list);
 - id, ignoreUntil (a date) and reason on every [[IgnoredVulns]] entry, with the
   reason naming its exception category;
+- exactly one "Evidence: " clause before ". Trigger:" in each reason, listing
+  existing repository-root-relative files or directories separated by "; ",
+  each optionally followed by a space and explanatory text;
 - no id listed twice in one file;
 - a lockfile next to it, since osv-scanner applies the file only to lockfiles in
   its own directory (the gate passes no --config).
@@ -95,29 +98,78 @@ def check_changed(paths: list[str]) -> int:
     return 1
 
 
+def check_evidence(reason: str, root: Path, where: str) -> list[str]:
+    before, marker, rest = reason.partition("Evidence: ")
+    if not marker or reason.count("Evidence:") != 1 or not before.endswith(" ") or "Trigger:" in before:
+        return [f"{where}: reason must contain exactly one Evidence: clause before Trigger:"]
+    evidence, trigger, _ = rest.partition(". Trigger:")
+    if not trigger:
+        return [f"{where}: Evidence: clause must end with '. Trigger:'"]
+
+    errors = []
+    for item in evidence.split("; "):
+        name = item.partition(" ")[0]
+        if not name:
+            errors.append(f"{where}: Evidence: item must start with a repository path")
+            continue
+        path = Path(name)
+        if path.is_absolute() or ".." in path.parts:
+            errors.append(f"{where}: Evidence: path {name!r} must be relative to the repository root")
+            continue
+        try:
+            target = (root / path).resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            errors.append(f"{where}: Evidence: path {name!r} does not exist or cannot be resolved")
+            continue
+        if not target.is_relative_to(root) or not (target.is_file() or target.is_dir()):
+            errors.append(f"{where}: Evidence: path {name!r} must be a file or directory in the repository")
+    return errors
+
+
+def repository_root(path: Path) -> Path | None:
+    """The nearest directory at or above path's directory that holds a .git entry.
+
+    Not `git rev-parse --show-toplevel`: inside a git hook GIT_DIR is set, and git then
+    takes the current directory as the work tree, so the root would be the toml's own
+    directory and every evidence path would look missing.
+    """
+    for directory in [path.resolve().parent, *path.resolve().parent.parents]:
+        if (directory / ".git").exists():
+            return directory
+    return None
+
+
+def check_entry(entry: dict, root: Path, where: str) -> list[str]:
+    errors = [f"{where}: unknown key {key!r}" for key in sorted(set(entry) - ENTRY_KEYS)]
+    errors += [f"{where}: missing {key!r}" for key in sorted(ENTRY_KEYS - set(entry))]
+    if "ignoreUntil" in entry and not isinstance(entry["ignoreUntil"], datetime.date):
+        errors.append(f"{where}: ignoreUntil is not a date")
+    reason = str(entry.get("reason", ""))
+    if not reason.startswith("category "):
+        errors.append(f"{where}: reason must start with its exception category")
+    errors.extend(check_evidence(reason, root, where))
+    return errors
+
+
 def check_file(path: Path) -> list[str]:
     errors: list[str] = []
     try:
         data = tomllib.loads(path.read_text())
     except tomllib.TOMLDecodeError as exc:
         return [f"{path}: does not parse ({exc}); osv-scanner would skip it"]
+    root = repository_root(path)
+    if root is None:
+        return [f"{path}: no .git at or above it; cannot resolve Evidence: paths"]
     for key in sorted(set(data) - TOP_KEYS):
         errors.append(f"{path}: unknown top-level key {key!r}")
     seen: set[str] = set()
     for n, entry in enumerate(data.get("IgnoredVulns", []), start=1):
         where = f"{path}: IgnoredVulns #{n}"
-        for key in sorted(set(entry) - ENTRY_KEYS):
-            errors.append(f"{where}: unknown key {key!r}")
-        for key in sorted(ENTRY_KEYS - set(entry)):
-            errors.append(f"{where}: missing {key!r}")
+        errors.extend(check_entry(entry, root, where))
         vid = entry.get("id")
         if vid in seen:
             errors.append(f"{where}: id {vid} listed twice")
         seen.add(vid)
-        if "ignoreUntil" in entry and not isinstance(entry["ignoreUntil"], datetime.date):
-            errors.append(f"{where}: ignoreUntil is not a date")
-        if not str(entry.get("reason", "")).startswith("category "):
-            errors.append(f"{where}: reason must start with its exception category")
     if not any((path.parent / name).exists() for name in LOCKFILES):
         errors.append(f"{path}: no lockfile in {path.parent}; the file applies to nothing")
     return errors

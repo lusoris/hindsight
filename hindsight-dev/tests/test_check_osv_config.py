@@ -1,4 +1,4 @@
-"""Tests for the OSV trigger check in scripts/check-osv-config.py (--osv-api).
+"""Tests for OSV evidence paths and advisory triggers in scripts/check-osv-config.py.
 
 An exception ends when its trigger fires, so the trigger must name the first release that fixes
 the advisory. Review of an exception once caught a trigger naming filelock 4.2.1 for an advisory
@@ -54,6 +54,97 @@ def _exceptions(tmp_path: Path, *entries: tuple[str, str]) -> Path:
     path.write_text(body)
     (tmp_path / "uv.lock").write_text("")
     return path
+
+
+@pytest.fixture
+def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Run outside the fixture repository, with the config below its root."""
+    for key in list(os.environ):
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", root], check=True)
+    (root / "nested").mkdir()
+    (root / "source.py").touch()
+    return root
+
+
+def test_minimatch_claim_without_evidence_fails(repo: Path) -> None:
+    path = _exceptions(
+        repo / "nested",
+        (
+            "GHSA-g3hv-75wg-m249",
+            "patterns come from trusted local config and build tooling, not request input. Trigger: a fix.",
+        ),
+    )
+    errors = check_mod.check_file(path)
+    assert len(errors) == 1
+    assert errors[0].startswith(f"{path}: IgnoredVulns #1:") and "Evidence:" in errors[0]
+
+
+def test_each_evidence_path_must_exist(repo: Path) -> None:
+    path = _exceptions(
+        repo / "nested",
+        ("GHSA-a", "Evidence: source.py. Trigger: a fix."),
+        ("GHSA-b", "Evidence: source.py line 12; missing.py test_example. Trigger: a fix."),
+    )
+    errors = check_mod.check_file(path)
+    assert len(errors) == 1
+    assert errors[0].startswith(f"{path}: IgnoredVulns #2:") and "missing.py" in errors[0]
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "Evidence: . Trigger: a fix.",
+        "Evidence: source.py; . Trigger: a fix.",
+        "Evidence: source.py. Evidence: nested. Trigger: a fix.",
+        "Evidence: source.py without a trigger.",
+        "Trigger: a fix. Evidence: source.py. Trigger: another fix.",
+    ],
+)
+def test_malformed_evidence_fails(repo: Path, reason: str) -> None:
+    path = _exceptions(repo / "nested", ("GHSA-a", reason))
+    errors = check_mod.check_file(path)
+    assert len(errors) == 1 and "Evidence:" in errors[0]
+
+
+@pytest.mark.parametrize("name", ["absolute", "../outside", "link"])
+def test_evidence_stays_in_the_repository(repo: Path, name: str) -> None:
+    outside = repo.parent / "outside"
+    outside.touch()
+    (repo / "link").symlink_to(outside)
+    if name == "absolute":
+        name = str(repo / "source.py")
+    path = _exceptions(repo / "nested", ("GHSA-a", f"Evidence: {name}. Trigger: a fix."))
+    errors = check_mod.check_file(path)
+    assert len(errors) == 1 and name in errors[0]
+
+
+def test_evidence_uses_the_configs_git_root(repo: Path) -> None:
+    path = _exceptions(repo / "nested", ("GHSA-a", "Evidence: source.py line 12; nested. Trigger: a fix."))
+    assert check_mod.check_file(path) == []
+    assert check_mod.check_file(path.relative_to(Path.cwd())) == []
+
+
+def test_evidence_resolves_inside_a_git_hook(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A pre-commit hook runs with GIT_DIR set; git then reports the current directory as the
+    # work tree, which once made every evidence path look missing during commit.
+    _exceptions(repo / "nested", ("GHSA-a", "Evidence: source.py. Trigger: a fix."))
+    monkeypatch.setenv("GIT_DIR", str(repo / ".git"))
+    monkeypatch.chdir(repo / "nested")
+    assert check_mod.check_file(Path("osv-scanner.toml")) == []
+
+
+def test_all_tracked_osv_configs_pass() -> None:
+    files = subprocess.check_output(["git", "ls-files", "-z", "*osv-scanner.toml"], cwd=REPO_ROOT, text=True)
+    paths = [REPO_ROOT / name for name in files.split("\0") if name]
+    assert paths
+    errors = [error for path in paths for error in check_mod.check_file(path)]
+    assert errors == []
 
 
 @dataclass
