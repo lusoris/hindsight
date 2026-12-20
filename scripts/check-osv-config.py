@@ -15,8 +15,9 @@ requires:
   "; " and put any explanation after a space. Only the first token of each
   item is checked. It must name an existing tracked file or a directory
   containing a tracked file, relative to the nearest directory with a .git
-  entry at or above the TOML file. The root itself and paths containing a
-  .git component are invalid. Commands in the explanation are never rerun;
+  entry at or above the TOML file. A symlink and its resolved target must
+  both be tracked. The root itself and paths containing a .git component
+  are invalid. Commands in the explanation are never rerun;
 - no id listed twice in one file;
 - a lockfile next to it, since osv-scanner applies the file only to lockfiles in
   its own directory (the gate passes no --config).
@@ -104,10 +105,32 @@ def check_changed(paths: list[str]) -> int:
     return 1
 
 
+def git_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"}}
+
+
 @cache
+def git_directory(root: Path) -> Path:
+    output = subprocess.check_output(["git", "-C", root, "rev-parse", "--absolute-git-dir"], env=git_env())
+    return Path(os.fsdecode(output).removesuffix("\n"))
+
+
 def tracked_paths(root: Path) -> tuple[set[Path], set[Path]]:
-    """Read each repository's index once, independent of the invoking hook."""
-    env = {k: v for k, v in os.environ.items() if k not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"}}
+    """Use a partial commit's temporary index only for its own worktree."""
+    if index := os.environ.get("GIT_INDEX_FILE"):
+        # Resolve relative to the hook's working directory before git -C changes it.
+        candidate = Path(index).resolve()
+        if git_directory(root) in candidate.parents:
+            return _tracked_paths(root, candidate)
+    return _tracked_paths(root, None)
+
+
+@cache
+def _tracked_paths(root: Path, index: Path | None) -> tuple[set[Path], set[Path]]:
+    """Read each worktree and index pair once."""
+    env = git_env()
+    if index is not None:
+        env["GIT_INDEX_FILE"] = str(index)
     output = subprocess.check_output(["git", "-C", root, "ls-files", "-z"], env=env)
     files = {Path(os.fsdecode(name)) for name in output.split(b"\0") if name}
     directories = {parent for path in files for parent in path.parents if parent.parts}
@@ -124,7 +147,7 @@ def check_evidence(reason: str, root: Path, where: str) -> list[str]:
 
     try:
         files, directories = tracked_paths(root)
-    except (OSError, subprocess.CalledProcessError) as exc:
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
         return [f"{where}: cannot list tracked Evidence: paths in {root} ({exc})"]
 
     problems = (evidence_item_problem(item.partition(" ")[0], root, files, directories) for item in evidence.split("; "))
@@ -144,9 +167,15 @@ def evidence_item_problem(name: str, root: Path, files: set[Path], directories: 
         return f"path {name!r} does not exist or cannot be resolved"
     if not target.is_relative_to(root) or not (target.is_file() or target.is_dir()):
         return f"path {name!r} must be a file or directory in the repository"
-    if target == root or ".git" in path.parts or ".git" in target.relative_to(root).parts:
+    relative = target.relative_to(root)
+    if target == root or ".git" in path.parts or ".git" in relative.parts:
         return f"path {name!r} must not name the repository root or Git metadata"
-    if path not in (directories if target.is_dir() else files):
+    # Git indexes a symlink as a file even when it points to a directory.
+    if path != relative and path not in files:
+        return f"path {name!r} must be a tracked symlink"
+    if relative not in (directories if target.is_dir() else files):
+        if path != relative:
+            return f"path {name!r} resolves to untracked target {str(relative)!r}"
         return f"path {name!r} must be a tracked file or contain a tracked file"
     return None
 

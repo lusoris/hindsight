@@ -139,6 +139,33 @@ def test_evidence_requires_a_tracked_path(repo: Path, name: str) -> None:
     assert len(errors) == 1 and repr(name) in errors[0]
 
 
+@pytest.mark.parametrize("target", ["source.py", "nested"])
+def test_tracked_symlink_to_tracked_evidence_passes(repo: Path, target: str) -> None:
+    (repo / "link").symlink_to(target)
+    subprocess.run(["git", "-C", repo, "add", "link"], check=True)
+    path = _exceptions(repo / "nested", ("GHSA-a", "Evidence: link. Trigger: a fix."))
+    assert check_mod.check_file(path) == []
+
+
+@pytest.mark.parametrize("target", ["ignored/data.py", "ignored"])
+def test_tracked_symlink_to_ignored_evidence_fails(repo: Path, target: str) -> None:
+    (repo / ".gitignore").write_text("ignored/\n")
+    (repo / "ignored").mkdir()
+    (repo / "ignored" / "data.py").touch()
+    (repo / "link").symlink_to(target)
+    subprocess.run(["git", "-C", repo, "add", "link"], check=True)
+    path = _exceptions(repo / "nested", ("GHSA-a", "Evidence: link. Trigger: a fix."))
+    errors = check_mod.check_file(path)
+    assert len(errors) == 1 and f"'link' resolves to untracked target '{target}'" in errors[0]
+
+
+def test_untracked_symlink_to_tracked_evidence_fails(repo: Path) -> None:
+    (repo / "link").symlink_to("source.py")
+    path = _exceptions(repo / "nested", ("GHSA-a", "Evidence: link. Trigger: a fix."))
+    errors = check_mod.check_file(path)
+    assert len(errors) == 1 and "'link' must be a tracked" in errors[0]
+
+
 def test_evidence_uses_the_configs_git_root(repo: Path) -> None:
     path = _exceptions(repo / "nested", ("GHSA-a", "Evidence: source.py line 12; nested. Trigger: a fix."))
     assert check_mod.check_file(path) == []
@@ -170,6 +197,52 @@ def test_evidence_resolves_inside_a_git_hook(repo: Path, monkeypatch: pytest.Mon
     monkeypatch.setenv("GIT_INDEX_FILE", str(repo / "alternate-index"))
     monkeypatch.chdir(repo / "nested")
     assert check_mod.check_file(Path("osv-scanner.toml")) == []
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_evidence_uses_the_hook_index_for_a_partial_commit(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, linked: bool
+) -> None:
+    subprocess.run(
+        ["git", "-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "base"],
+        check=True,
+    )
+    if linked:
+        worktree = repo.parent / "linked"
+        subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "--detach", worktree], check=True)
+        repo = worktree
+    monkeypatch.chdir(repo)
+    (repo / "staged.py").touch()
+    subprocess.run(["git", "add", "staged.py"], check=True)
+    path = _exceptions(repo / "nested", ("GHSA-a", "Evidence: source.py; staged.py. Trigger: a fix."))
+    # The default index includes staged.py. Cache it before switching to the hook's index.
+    assert check_mod.check_file(path) == []
+
+    git_dir = subprocess.check_output(["git", "rev-parse", "--git-dir"], text=True).rstrip("\n")
+    index = Path(git_dir) / "next-index-1.lock"
+    monkeypatch.setenv("GIT_INDEX_FILE", str(index))
+    subprocess.run(["git", "read-tree", "HEAD"], check=True)
+    assert index.is_file()
+    errors = check_mod.check_file(path)
+    assert len(errors) == 1 and "'staged.py' must be a tracked file" in errors[0]
+
+
+@pytest.mark.parametrize("via_symlink", [False, True])
+def test_evidence_ignores_a_foreign_index(repo: Path, monkeypatch: pytest.MonkeyPatch, via_symlink: bool) -> None:
+    other = repo.parent / "other"
+    subprocess.run(["git", "init", "-q", other], check=True)
+    (other / "other.py").touch()
+    subprocess.run(["git", "-C", other, "add", "other.py"], check=True)
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(other))
+    index = other / ".git" / "index"
+    if via_symlink:
+        link = repo / ".git" / "foreign-index"
+        link.symlink_to(index)
+        index = link
+    monkeypatch.setenv("GIT_INDEX_FILE", str(index))
+    path = _exceptions(repo / "nested", ("GHSA-a", "Evidence: source.py. Trigger: a fix."))
+    assert check_mod.check_file(path) == []
 
 
 def test_all_tracked_osv_configs_pass() -> None:
