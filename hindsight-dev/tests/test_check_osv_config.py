@@ -166,6 +166,15 @@ def test_untracked_symlink_to_tracked_evidence_fails(repo: Path) -> None:
     assert len(errors) == 1 and "'link' must be a tracked" in errors[0]
 
 
+def test_evidence_through_a_symlinked_directory_names_the_real_path(repo: Path) -> None:
+    (repo / "nested" / "real.py").touch()
+    (repo / "link").symlink_to("nested")
+    subprocess.run(["git", "-C", repo, "add", "link", "nested/real.py"], check=True)
+    path = _exceptions(repo / "nested", ("GHSA-a", "Evidence: link/real.py. Trigger: a fix."))
+    errors = check_mod.check_file(path)
+    assert len(errors) == 1 and "symlinked directory; name the real path 'nested/real.py'" in errors[0]
+
+
 def test_evidence_uses_the_configs_git_root(repo: Path) -> None:
     path = _exceptions(repo / "nested", ("GHSA-a", "Evidence: source.py line 12; nested. Trigger: a fix."))
     assert check_mod.check_file(path) == []
@@ -228,7 +237,9 @@ def test_evidence_uses_the_hook_index_for_a_partial_commit(
 
 
 @pytest.mark.parametrize("via_symlink", [False, True])
-def test_evidence_ignores_a_foreign_index(repo: Path, monkeypatch: pytest.MonkeyPatch, via_symlink: bool) -> None:
+def test_evidence_ignores_a_foreign_index(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], via_symlink: bool
+) -> None:
     other = repo.parent / "other"
     subprocess.run(["git", "init", "-q", other], check=True)
     (other / "other.py").touch()
@@ -243,6 +254,8 @@ def test_evidence_ignores_a_foreign_index(repo: Path, monkeypatch: pytest.Monkey
     monkeypatch.setenv("GIT_INDEX_FILE", str(index))
     path = _exceptions(repo / "nested", ("GHSA-a", "Evidence: source.py. Trigger: a fix."))
     assert check_mod.check_file(path) == []
+    # The fallback to the default index is named, not silent.
+    assert "is not in the git directory of" in capsys.readouterr().err
 
 
 def test_all_tracked_osv_configs_pass() -> None:

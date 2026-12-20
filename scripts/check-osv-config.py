@@ -17,7 +17,9 @@ requires:
   containing a tracked file, relative to the nearest directory with a .git
   entry at or above the TOML file. A symlink and its resolved target must
   both be tracked. The root itself and paths containing a .git component
-  are invalid. Commands in the explanation are never rerun;
+  are invalid. Tracked means in the index git uses for this commit: inside a
+  hook for a commit that names its paths, that is the hook's GIT_INDEX_FILE.
+  Commands in the explanation are never rerun;
 - no id listed twice in one file;
 - a lockfile next to it, since osv-scanner applies the file only to lockfiles in
   its own directory (the gate passes no --config).
@@ -122,7 +124,16 @@ def tracked_paths(root: Path) -> tuple[set[Path], set[Path]]:
         candidate = Path(index).resolve()
         if git_directory(root) in candidate.parents:
             return _tracked_paths(root, candidate)
+        _note_foreign_index(candidate, root)
     return _tracked_paths(root, None)
+
+
+@cache
+def _note_foreign_index(index: Path, root: Path) -> None:
+    print(
+        f"check-osv-config: GIT_INDEX_FILE {index} is not in the git directory of {root}; using its default index",
+        file=sys.stderr,
+    )
 
 
 @cache
@@ -150,7 +161,9 @@ def check_evidence(reason: str, root: Path, where: str) -> list[str]:
     except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
         return [f"{where}: cannot list tracked Evidence: paths in {root} ({exc})"]
 
-    problems = (evidence_item_problem(item.partition(" ")[0], root, files, directories) for item in evidence.split("; "))
+    problems = (
+        evidence_item_problem(item.partition(" ")[0], root, files, directories) for item in evidence.split("; ")
+    )
     return [f"{where}: Evidence: {problem}" for problem in problems if problem]
 
 
@@ -172,7 +185,9 @@ def evidence_item_problem(name: str, root: Path, files: set[Path], directories: 
         return f"path {name!r} must not name the repository root or Git metadata"
     # Git indexes a symlink as a file even when it points to a directory.
     if path != relative and path not in files:
-        return f"path {name!r} must be a tracked symlink"
+        if (root / path).is_symlink():
+            return f"path {name!r} must be a tracked symlink"
+        return f"path {name!r} goes through a symlinked directory; name the real path {str(relative)!r}"
     if relative not in (directories if target.is_dir() else files):
         if path != relative:
             return f"path {name!r} resolves to untracked target {str(relative)!r}"
