@@ -1,4 +1,4 @@
-import type { IAgentRuntime, Memory, Provider, Evaluator } from "@elizaos/core";
+import type { IAgentRuntime, Memory, Provider, RegisteredEvaluator } from "@elizaos/core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createHindsightPlugin,
@@ -48,10 +48,27 @@ function getProvider(plugin: ReturnType<typeof createHindsightPlugin>): Provider
   return provider;
 }
 
-function getEvaluator(plugin: ReturnType<typeof createHindsightPlugin>): Evaluator {
+function getEvaluator(plugin: ReturnType<typeof createHindsightPlugin>): RegisteredEvaluator {
   const evaluator = plugin.evaluators?.[0];
   if (!evaluator) throw new Error("evaluator missing");
   return evaluator;
+}
+
+// Core 2 runs deterministic evaluators without asking a model for output.
+async function runEvaluator(evaluator: RegisteredEvaluator, message: Memory, responses?: Memory[]) {
+  const context = {
+    runtime,
+    message,
+    options: { responses },
+    state: { values: {}, data: {}, text: "" },
+    prepared: undefined,
+  };
+  if (!(await evaluator.shouldRun(context))) return;
+  const output = evaluator.resolveOutput!(context);
+  expect(output).toBeDefined();
+  for (const processor of evaluator.processors!) {
+    await processor.process({ ...context, output, evaluatorName: evaluator.name });
+  }
 }
 
 describe("createHindsightPlugin", () => {
@@ -152,11 +169,11 @@ describe("createHindsightPlugin", () => {
     });
   });
 
-  describe("retain evaluator", () => {
+  describe("core 2 retain evaluator", () => {
     it("retains the incoming user message", async () => {
       const evaluator = getEvaluator(createHindsightPlugin({ client, retain: { async: false } }));
       const message = userMessage("Remember I like dark mode");
-      await evaluator.handler(runtime, message, undefined, undefined, undefined, undefined);
+      await runEvaluator(evaluator, message);
       expect(client.retain).toHaveBeenCalledWith(USER_ID, "Remember I like dark mode", {
         async: false,
         tags: undefined,
@@ -166,14 +183,15 @@ describe("createHindsightPlugin", () => {
 
     it("validates only messages that have text", async () => {
       const evaluator = getEvaluator(createHindsightPlugin({ client }));
-      expect(await evaluator.validate(runtime, userMessage("hi"))).toBe(true);
-      expect(await evaluator.validate(runtime, userMessage("  "))).toBe(false);
+      const context = { runtime, options: {} };
+      expect(await evaluator.shouldRun({ ...context, message: userMessage("  ") })).toBe(false);
+      expect(await evaluator.shouldRun({ ...context, message: userMessage("hi") })).toBe(true);
     });
 
     it("skips the agent's own message by default", async () => {
       const evaluator = getEvaluator(createHindsightPlugin({ client, retain: { async: false } }));
       const agentMsg = { ...userMessage("my reply"), entityId: AGENT_ID } as Memory;
-      await evaluator.handler(runtime, agentMsg, undefined, undefined, undefined, undefined);
+      await runEvaluator(evaluator, agentMsg);
       expect(client.retain).not.toHaveBeenCalled();
     });
 
@@ -183,7 +201,8 @@ describe("createHindsightPlugin", () => {
       );
       const message = userMessage("hello");
       const responses = [{ ...userMessage("agent answer"), entityId: AGENT_ID } as Memory];
-      await evaluator.handler(runtime, message, undefined, undefined, undefined, responses);
+      await runEvaluator(evaluator, message, responses);
+      expect(client.retain).toHaveBeenCalledTimes(2);
       expect(client.retain).toHaveBeenCalledWith(USER_ID, "hello", expect.any(Object));
       expect(client.retain).toHaveBeenCalledWith(USER_ID, "agent answer", expect.any(Object));
     });
@@ -191,9 +210,7 @@ describe("createHindsightPlugin", () => {
     it("does not reject the turn when retain fails (async mode)", async () => {
       (client.retain as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("boom"));
       const evaluator = getEvaluator(createHindsightPlugin({ client }));
-      await expect(
-        evaluator.handler(runtime, userMessage("hi"), undefined, undefined, undefined, undefined)
-      ).resolves.toBeUndefined();
+      await expect(runEvaluator(evaluator, userMessage("hi"))).resolves.toBeUndefined();
     });
   });
 });
