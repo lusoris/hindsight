@@ -50,13 +50,27 @@ if [[ -n ${GIT_INDEX_FILE:-} ]]; then
     if [[ $(git rev-parse --is-inside-work-tree 2>/dev/null) == true ]]; then
         git rev-parse --show-toplevel | resolve_git_path > "$tmp/hook-root"
         IFS= read -r -d '' hook_root < "$tmp/hook-root"
+        # Let Git resolve a relative GIT_INDEX_FILE from the worktree root.
+        git rev-parse --path-format=absolute --git-path index | resolve_git_path > "$tmp/hook-index"
+    else
+        printf '%s\n' "$GIT_INDEX_FILE" | resolve_git_path > "$tmp/hook-index"
     fi
-    # Command substitution would strip trailing newlines from a valid filename.
-    "$python" -c 'from pathlib import Path; import sys
-print(Path(sys.argv[1]).resolve(), end="\0")' "$GIT_INDEX_FILE" > "$tmp/hook-index"
     IFS= read -r -d '' hook_index < "$tmp/hook-index"
 fi
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+
+# The nearest Git directory owns the index. A linked worktree's Git directory
+# is itself nested inside the main worktree's, so stop at the first match.
+index_git_dir=
+candidate=$hook_index
+while [[ -n $candidate && $candidate != / ]]; do
+    candidate=${candidate%/*}
+    candidate=${candidate:-/}
+    if git rev-parse --resolve-git-dir "$candidate" >/dev/null 2>&1; then
+        index_git_dir=$candidate
+        break
+    fi
+done
 
 selected_root=
 select_index() {
@@ -67,16 +81,15 @@ select_index() {
     selected_root=$1
     unset GIT_INDEX_FILE
     if [[ -n $hook_index ]]; then
-        # Git accepts an index anywhere for the worktree that ran the command.
-        if [[ $hook_root == "$1" ]]; then
-            export GIT_INDEX_FILE=$hook_index
-            return
-        fi
-        # For other roots require a direct child of the resolved Git directory.
-        # A linked worktree's index lives below the main .git/worktrees/.
         git -C "$1" rev-parse --absolute-git-dir | resolve_git_path > "$tmp/git-dir"
         IFS= read -r -d '' git_dir < "$tmp/git-dir"
-        if [[ ${hook_index%/*} == "$git_dir" ]]; then
+        # Only an index outside every Git directory follows the invoking root.
+        if [[ $index_git_dir == "$git_dir" || ( -z $index_git_dir && $hook_root == "$1" ) ]]; then
+            # Git treats a missing index as an empty listing.
+            if [[ ! -f $hook_index ]]; then
+                echo "check-osv-config: missing index file $hook_index" >&2
+                exit 1
+            fi
             export GIT_INDEX_FILE=$hook_index
         else
             echo "check-osv-config: GIT_INDEX_FILE $hook_index is not in the git directory of $1;" \

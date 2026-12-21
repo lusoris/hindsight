@@ -175,6 +175,7 @@ def test_each_evidence_path_must_exist(repo: Path) -> None:
         "Evidence: . Trigger: a fix.",
         "Evidence: source.py; . Trigger: a fix.",
         "Evidence: source.py. Evidence: nested. Trigger: a fix.",
+        "Evidence: source.py. Trigger: a fix. Evidence: nested/data.py.",
         "Evidence: source.py without a trigger.",
         "Trigger: a fix. Evidence: source.py. Trigger: another fix.",
     ],
@@ -396,6 +397,84 @@ def test_discovery_uses_the_invoking_worktrees_alternate_index(
     assert run.returncode == 0, run.stderr
     assert "1 files, 0 errors" in run.stdout
     assert "using its default index" not in run.stderr
+
+
+def test_relative_hook_index_from_subdirectory(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resolve the relative index from the worktree root just as git ls-files does."""
+    monkeypatch.chdir(repo / "nested")
+    monkeypatch.setenv("GIT_INDEX_FILE", ".git/index")
+    listing = subprocess.run(["git", "ls-files"], capture_output=True, text=True, check=True)
+    assert listing.stdout == "data.py\n"
+    path = _exceptions(Path.cwd(), ("GHSA-a", "Evidence: nested/data.py. Trigger: a fix."))
+    assert _check_file(path) == []
+
+
+@pytest.mark.parametrize("origin", ["other-repo", "main-to-linked", "linked-to-main"])
+def test_evidence_after_changing_worktrees_with_a_foreign_index(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, origin: str
+) -> None:
+    """Changing directory cannot transfer ownership of the original hook's index."""
+    if origin == "other-repo":
+        source = repo
+        destination = repo.parent / "other"
+        subprocess.run(["git", "init", "-q", destination], check=True)
+    else:
+        linked = _committed_worktree(repo, linked=True)
+        source, destination = (repo, linked) if origin == "main-to-linked" else (linked, repo)
+
+    monkeypatch.chdir(source)
+    (source / "only-here.py").touch()
+    subprocess.run(["git", "add", "only-here.py"], check=True)
+    monkeypatch.setenv("GIT_INDEX_FILE", str((_hook_git_dir() / "index").resolve()))
+    monkeypatch.chdir(destination)
+    (destination / "only-here.py").touch()
+    path = _exceptions(destination, ("GHSA-a", "Evidence: only-here.py. Trigger: a fix."))
+    run = _run_files(path)
+    assert run.returncode == 1, run.stdout
+    assert "'only-here.py' must be a tracked file" in run.stderr
+    assert "using its default index" in run.stderr
+
+
+def test_discovery_ignores_a_foreign_index(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A foreign index cannot hide a staged config from no-argument discovery."""
+    # Both indexes list a valid root config, so using the wrong one would pass.
+    _exceptions(repo)
+    subprocess.run(["git", "-C", repo, "add", "osv-scanner.toml"], check=True)
+    other = repo.parent / "other"
+    subprocess.run(["git", "init", "-q", other], check=True)
+    monkeypatch.chdir(other)
+    _exceptions(other)
+    (other / "x").mkdir()
+    (other / "x/osv-scanner.toml").write_text("[broken")
+    subprocess.run(["git", "add", "osv-scanner.toml", "x/osv-scanner.toml"], check=True)
+    monkeypatch.delenv("CHECK_OSV_API", raising=False)
+    monkeypatch.setenv("GIT_INDEX_FILE", str(repo / ".git/index"))
+    run = subprocess.run(["bash", REPO_ROOT / "scripts/check-osv-config.sh"], capture_output=True, text=True)
+    assert run.returncode == 1, run.stdout
+    assert "x/osv-scanner.toml: does not parse" in run.stderr
+    assert run.stderr.count("using its default index") == 1
+
+
+def test_missing_hook_index_fails_closed(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Even a config with no exceptions must not pass with a missing hook index."""
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("GIT_INDEX_FILE", ".git/missing-index")
+    run = _run_files(_exceptions(repo))
+    assert run.returncode == 1, run.stdout
+    assert "missing-index" in run.stderr
+
+
+def test_evidence_uses_an_index_nested_inside_its_git_directory(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An alternate index below a relocated Git directory still belongs to that root from outside it."""
+    git_dir = repo / ".git"
+    target = git_dir.replace(repo.parent / "metadata")
+    git_dir.symlink_to(target)
+    (target / "indexes").mkdir()
+    monkeypatch.setenv("GIT_INDEX_FILE", str(git_dir / "indexes/partial"))
+    subprocess.run(["git", "-C", repo, "read-tree", "--empty"], check=True)
+    path = _exceptions(repo, ("GHSA-a", "Evidence: source.py. Trigger: a fix."))
+    errors = _check_file(path)
+    assert len(errors) == 1 and "'source.py' must be a tracked file" in errors[0]
 
 
 @pytest.mark.parametrize("alternate", [False, True], ids=["default", "alternate"])
