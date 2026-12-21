@@ -1,0 +1,22 @@
+#!/bin/bash
+# Pre-push hook: diff-scoped docstring coverage, the check CodeRabbit runs as
+# its "Docstring Coverage" pre-merge check (80% of touched functions by default,
+# or reviews.pre_merge_checks.docstrings in .coderabbit.yaml).
+#
+# The check itself is the Praetor engine's `praetorctl docstrings check`
+# (tekmora/praetor, internal/docstrings); this hook only hands it git's
+# pre-push ref lines on stdin, so no copy of the checker lives here.
+# PRAETORCTL names another binary; a missing one refuses the push by name
+# instead of skipping the check. `git push --no-verify` is the deliberate bypass.
+
+set -euo pipefail
+
+PRAETORCTL="${PRAETORCTL:-praetorctl}"
+
+if ! command -v "$PRAETORCTL" >/dev/null 2>&1; then
+    echo "pre-push: docstring coverage check needs '$PRAETORCTL' (Praetor engine, tekmora/praetor) on PATH or in PRAETORCTL; refusing the push rather than skipping the check." >&2
+    exit 1
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+exec "$PRAETORCTL" docstrings check --pre-push --path="$REPO_ROOT"
