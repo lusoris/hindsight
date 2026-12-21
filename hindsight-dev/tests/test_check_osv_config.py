@@ -186,6 +186,26 @@ def test_malformed_evidence_fails(repo: Path, reason: str) -> None:
     assert len(errors) == 1 and "Evidence:" in errors[0]
 
 
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "Evidence: source.py explanation;missing.py. Trigger: a fix.",
+        "Evidence: source.py;source.py. Trigger: a fix.",
+    ],
+)
+def test_every_semicolon_separates_an_evidence_item(repo: Path, reason: str) -> None:
+    """A semicolon without its space cannot hide a second path from the check."""
+    path = _exceptions(repo / "nested", ("GHSA-a", reason))
+    errors = _check_file(path)
+    assert len(errors) == 1 and "separate items with '; '" in errors[0]
+
+
+def test_an_explanation_after_each_evidence_path_passes(repo: Path) -> None:
+    """Items joined by '; ' keep their explanations after the path."""
+    path = _exceptions(repo / "nested", ("GHSA-a", "Evidence: source.py checked; source.py again. Trigger: a fix."))
+    assert _check_file(path) == []
+
+
 @pytest.mark.parametrize("reason", ["Evidence: source.py. Trigger:", "Evidence: source.py. Trigger:   "])
 def test_an_empty_trigger_fails(repo: Path, reason: str) -> None:
     """A Trigger: clause with nothing after it names no condition that ends the exception."""

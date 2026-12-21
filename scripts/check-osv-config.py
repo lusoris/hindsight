@@ -140,7 +140,12 @@ def check_evidence(reason: str, root: Path, where: str, tracked: TrackedPaths) -
     if not trigger.strip():
         return [f"{where}: Trigger: clause is empty; name the condition that ends the exception"]
 
-    problems = (evidence_item_problem(item.partition(" ")[0], root, tracked) for item in evidence.split("; "))
+    # Split on every semicolon so no path hides behind a separator without its space.
+    first, *others = evidence.split(";")
+    if any(not item.startswith(" ") for item in others):
+        return [f"{where}: Evidence: separate items with '; ' (a semicolon and one space)"]
+    items = [first, *(item[1:] for item in others)]
+    problems = (evidence_item_problem(item.partition(" ")[0], root, tracked) for item in items)
     return [f"{where}: Evidence: {problem}" for problem in problems if problem]
 
 
