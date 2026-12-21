@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import ssl
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -253,7 +254,7 @@ def test_fetch_quotes_the_id(https: Mock) -> None:
     connection = https.return_value
     connection.getresponse.return_value = _response(200)
     assert check_mod.fetch_osv("RHSA-2026:ab_1.2") == {"affected": []}
-    assert https.call_args_list == [call("api.osv.dev", timeout=30)]
+    assert https.call_args_list == [call("api.osv.dev", timeout=30, context=check_mod._TLS)]
     assert connection.request.call_args_list == [call("GET", "/v1/vulns/RHSA-2026%3Aab_1.2")]
     assert connection.close.call_args_list == [call()]
 
@@ -282,7 +283,7 @@ def test_fetch_gives_up_after_the_last_attempt_naming_the_id(https: Mock, failur
     https.return_value.getresponse.side_effect = [failure] * 3
     with pytest.raises(RuntimeError, match=f"GHSA-a.*{cause}"):
         check_mod.fetch_osv("GHSA-a")
-    assert https.call_args_list == [call("api.osv.dev", timeout=30)] * 3
+    assert https.call_args_list == [call("api.osv.dev", timeout=30, context=check_mod._TLS)] * 3
     assert check_mod.time.sleep.call_args_list == [call(2.0), call(4.0)]
 
 
@@ -313,3 +314,9 @@ def test_the_wrapper_expands_the_flags_safely_for_old_bash() -> None:
     script = (REPO_ROOT / "scripts" / "check-osv-config.sh").read_text()
     line = next(ln for ln in script.splitlines() if "xargs -0" in ln)
     assert line.rstrip().endswith('${flags[@]+"${flags[@]}"}')
+
+
+def test_fetch_verifies_certificate_and_hostname() -> None:
+    """The context handed to HTTPSConnection checks the chain and the hostname."""
+    assert check_mod._TLS.verify_mode == ssl.CERT_REQUIRED
+    assert check_mod._TLS.check_hostname is True

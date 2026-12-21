@@ -47,6 +47,7 @@ import http.client
 import json
 import os
 import re
+import ssl
 import sys
 import time
 import urllib.parse
@@ -126,6 +127,8 @@ def check_file(path: Path) -> list[str]:
     return errors
 
 
+# Certificate chain and hostname verification, stated rather than left to the interpreter default.
+_TLS = ssl.create_default_context()
 OSV_ID = re.compile(r"[A-Za-z0-9._:-]+")
 MAX_OSV_LOOKUPS = 200
 OsvRecord = dict[str, Any]
@@ -147,7 +150,8 @@ def fetch_osv(vid: str) -> OsvRecord | None:
     path = "/v1/vulns/" + urllib.parse.quote(vid, safe="")
     for attempt in range(1, FETCH_ATTEMPTS + 1):
         try:
-            with closing(http.client.HTTPSConnection("api.osv.dev", timeout=30)) as connection:
+            # nosemgrep: python.lang.security.audit.httpsconnection-detected.httpsconnection-detected -- the rule flags any HTTPSConnection because old Pythons skipped certificate checks; this passes ssl.create_default_context() explicitly, which verifies the chain and the hostname on every supported Python, to the fixed host api.osv.dev (the urlopen it replaced accepted file:// URLs); category D, expires 2027-04-20, ends when the scanner rule is retired or the fetch moves to an HTTP client library
+            with closing(http.client.HTTPSConnection("api.osv.dev", timeout=30, context=_TLS)) as connection:
                 connection.request("GET", path)
                 with closing(connection.getresponse()) as response:
                     status = response.status
