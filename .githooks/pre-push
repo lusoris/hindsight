@@ -18,5 +18,12 @@ if ! command -v "$PRAETORCTL" >/dev/null 2>&1; then
     exit 1
 fi
 
+# git passes the destination remote as $1. The engine command takes no remote
+# and resolves the pushed-range base from origin, so a push elsewhere is judged
+# against origin's default branch; say so rather than let it pass unnoticed.
+if [ "${1:-origin}" != "origin" ]; then
+    echo "pre-push: docstring coverage for this push to '$1' is judged against origin's default branch (praetorctl docstrings check has no remote option)." >&2
+fi
+
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 exec "$PRAETORCTL" docstrings check --pre-push --path="$REPO_ROOT"

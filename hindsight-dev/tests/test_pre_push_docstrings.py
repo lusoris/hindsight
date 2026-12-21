@@ -69,10 +69,10 @@ def _commit(fixture: PushFixture, source: str) -> None:
     _git(fixture.work, fixture.env, "commit", "-q", "-m", "plant")
 
 
-def _push(fixture: PushFixture) -> subprocess.CompletedProcess[str]:
-    """Push the feature branch to origin, letting the pre-push hook decide."""
+def _push(fixture: PushFixture, remote: str = "origin") -> subprocess.CompletedProcess[str]:
+    """Push the feature branch to remote, letting the pre-push hook decide."""
     return subprocess.run(
-        ["git", "push", "origin", "feature"],
+        ["git", "push", remote, "feature"],
         cwd=fixture.work,
         env=fixture.env,
         capture_output=True,
@@ -120,6 +120,27 @@ def test_hook_lets_the_push_through_when_the_check_passes(tmp_path: Path) -> Non
     push = _push(fixture)
 
     assert push.returncode == 0, push.stdout + push.stderr
+    # The push passed because the checker ran and passed, not because the hook skipped it.
+    argv = (tmp_path / "argv").read_text(encoding="utf-8").splitlines()
+    assert argv == ["docstrings", "check", "--pre-push", f"--path={fixture.work}"]
+    head = _git(fixture.work, fixture.env, "rev-parse", "HEAD").stdout.strip()
+    assert f"refs/heads/feature {head} refs/heads/feature " in (tmp_path / "stdin").read_text(encoding="utf-8")
+    assert "pre-push:" not in push.stderr
+
+
+def test_hook_names_origin_as_the_base_for_a_push_to_another_remote(tmp_path: Path) -> None:
+    """A push to another remote is still checked, and the hook says origin supplies the base."""
+    fixture = _make_fixture(tmp_path)
+    _commit(fixture, DOCUMENTED)
+    origin_url = _git(fixture.work, fixture.env, "remote", "get-url", "origin").stdout.strip()
+    _git(fixture.work, fixture.env, "remote", "add", "fork", origin_url)
+    fixture.env["PRAETORCTL"] = str(_write_stub(tmp_path, exit_code=1))
+
+    push = _push(fixture, remote="fork")
+
+    assert push.returncode != 0, push.stdout + push.stderr
+    assert "to 'fork' is judged against origin's default branch" in push.stderr
+    assert (tmp_path / "argv").read_text(encoding="utf-8").splitlines()[:3] == ["docstrings", "check", "--pre-push"]
 
 
 def test_hook_refuses_by_name_when_praetorctl_is_missing(tmp_path: Path) -> None:

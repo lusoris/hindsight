@@ -110,6 +110,13 @@ This configures git to use the hooks in `.githooks/`, which run all scripts in `
 - **Python**: `ruff check --fix`, `ruff format`, `ty check`
 - **TypeScript**: `eslint --fix`, `prettier`
 
+The pre-push hook refuses a push whose new or changed functions are less than 80% documented, the same diff-scoped check CodeRabbit runs as its Docstring Coverage pre-merge check. It runs `praetorctl docstrings check` from the [Praetor](https://github.com/tekmora/praetor) engine, which must be on `PATH`; the hook refuses every push while it is missing. Install it with Go and point the hook at the installed name:
+
+```bash
+go install github.com/cordanaLLM/praetor/cmd/standardsctl@latest
+export PRAETORCTL=standardsctl   # or link it as praetorctl on PATH
+```
+
 #### Manual linting and formatting
 
 ```bash
