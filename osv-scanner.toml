@@ -19,27 +19,3 @@ reason = "category D, entered 2026-11-02: no patched diskcache release exists (l
 id = "GHSA-c6wh-w8c3-cv3g"
 ignoreUntil = 2027-04-13
 reason = "category D, entered 2026-12-14: fixed only in glob 14.0.6, and glob 7.2.3 sits under @jest/reporters, jest-config and jest-runtime 29.7.0 (latest 29.x, ^7.1.3) and test-exclude 6.0.0 (^7.1.4), checked with npm view <parent>@<major> dependencies.glob on 2026-12-14; an override to glob 14 breaks them, because glob 14 has no default export and is not a function: @jest/reporters throws on a per-path coverageThreshold and test-exclude 6 cannot promisify it (run 2026-12-14 with jest 29.7.0 and glob 14.0.7); jest 30 is a major upgrade of the TypeScript client test runner. Dev-only test tooling with patterns from jest config. Trigger: the TypeScript client moving to jest 30 (glob ^13 parents), then a root package.json glob 13 -> 14 override (the integration manifests' overrides do not reach this lockfile), or a glob 7.x fix."
-
-[[IgnoredVulns]]
-# orjson: loads() reuses a cached object key on a 64-bit hash match without comparing the key strings (OSV summary); root uv.lock, via hindsight-api-slim (the only dependent in this lock).
-id = "GHSA-8w9h-qcf8-jg86"
-ignoreUntil = 2026-12-24
-reason = "category C, entered 2026-12-14 (10-day interval, so the expiry forces a re-check for a fixed orjson): unfixed upstream, orjson 3.13.0 (latest, PyPI 2026-12-14) is affected and no fixed release exists; hindsight_api calls no orjson encoder (audit rows and the graph route moved to the stdlib encoder in this change; tests/test_no_orjson_encoder.py refuses an orjson dumps call), and its one orjson.loads call (engine/embeddings.py) parses bytes from the operator-configured TEI embeddings server, never a memoryview and never client input. litellm 1.106.12 uses orjson only under litellm/proxy, which hindsight does not run. Trigger: an orjson release that fixes it, then lock it and drop this entry."
-
-[[IgnoredVulns]]
-# orjson: compact serializer heap buffer overflow on a list of strings followed by numbers (OSV summary); root uv.lock, via hindsight-api-slim (the only dependent in this lock).
-id = "GHSA-gxwc-9pfr-x84p"
-ignoreUntil = 2026-12-24
-reason = "category C, entered 2026-12-14 (10-day interval, so the expiry forces a re-check for a fixed orjson): unfixed upstream, orjson 3.13.0 (latest, PyPI 2026-12-14) is affected and no fixed release exists; hindsight_api calls no orjson encoder (audit rows and the graph route moved to the stdlib encoder in this change; tests/test_no_orjson_encoder.py refuses an orjson dumps call), and its one orjson.loads call (engine/embeddings.py) parses bytes from the operator-configured TEI embeddings server, never a memoryview and never client input. litellm 1.106.12 uses orjson only under litellm/proxy, which hindsight does not run. Trigger: an orjson release that fixes it, then lock it and drop this entry."
-
-[[IgnoredVulns]]
-# orjson: compact serializer out-of-bounds write on nested arrays (OSV summary); root uv.lock, via hindsight-api-slim (the only dependent in this lock).
-id = "GHSA-x24x-6cph-g679"
-ignoreUntil = 2026-12-24
-reason = "category C, entered 2026-12-14 (10-day interval, so the expiry forces a re-check for a fixed orjson): unfixed upstream, orjson 3.13.0 (latest, PyPI 2026-12-14) is affected and no fixed release exists; hindsight_api calls no orjson encoder (audit rows and the graph route moved to the stdlib encoder in this change; tests/test_no_orjson_encoder.py refuses an orjson dumps call), and its one orjson.loads call (engine/embeddings.py) parses bytes from the operator-configured TEI embeddings server, never a memoryview and never client input. litellm 1.106.12 uses orjson only under litellm/proxy, which hindsight does not run. Trigger: an orjson release that fixes it, then lock it and drop this entry."
-
-[[IgnoredVulns]]
-# orjson: loads() reads through a released memoryview (OSV summary); root uv.lock, via hindsight-api-slim (the only dependent in this lock).
-id = "GHSA-xx49-6mph-j9xm"
-ignoreUntil = 2026-12-24
-reason = "category C, entered 2026-12-14 (10-day interval, so the expiry forces a re-check for a fixed orjson): unfixed upstream, orjson 3.13.0 (latest, PyPI 2026-12-14) is affected and no fixed release exists; hindsight_api calls no orjson encoder (audit rows and the graph route moved to the stdlib encoder in this change; tests/test_no_orjson_encoder.py refuses an orjson dumps call), and its one orjson.loads call (engine/embeddings.py) parses bytes from the operator-configured TEI embeddings server, never a memoryview and never client input. litellm 1.106.12 uses orjson only under litellm/proxy, which hindsight does not run. Trigger: an orjson release that fixes it, then lock it and drop this entry."
