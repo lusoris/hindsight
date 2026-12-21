@@ -94,7 +94,33 @@ def _reject_constant(literal: str) -> None:
     raise jsonlib.JSONDecodeError(f"{literal} is not a JSON value", literal, 0)
 
 
-_STRICT_JSON = jsonlib.JSONDecoder(parse_constant=_reject_constant)
+# Largest finite float32: retain packs vectors into array("f"), which turns anything larger into inf.
+_FLOAT32_MAX = 3.4028234663852886e38
+
+
+def _finite_float32(literal: str, value: float) -> float:
+    if not abs(value) <= _FLOAT32_MAX:  # also catches inf and nan from an overflowing exponent
+        raise jsonlib.JSONDecodeError(f"{literal} is outside the float32 range of a vector coordinate", literal, 0)
+    return value
+
+
+def _parse_float(literal: str) -> float:
+    """Refuse a number like 1e999: the default parser turns it into inf without calling parse_constant."""
+    return _finite_float32(literal, float(literal))
+
+
+def _parse_int(literal: str) -> int:
+    """Refuse an integer no float32 coordinate can hold, such as 10**50."""
+    value = int(literal)
+    try:
+        as_float = float(value)
+    except OverflowError:  # beyond float64, so beyond float32 too
+        as_float = float("inf")
+    _finite_float32(literal, as_float)
+    return value
+
+
+_STRICT_JSON = jsonlib.JSONDecoder(parse_constant=_reject_constant, parse_float=_parse_float, parse_int=_parse_int)
 
 
 def _parse_tei_body(body: bytes) -> Any:
