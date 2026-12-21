@@ -297,6 +297,25 @@ def test_evidence_resolves_inside_a_git_hook(repo: Path, monkeypatch: pytest.Mon
     assert "using its default index" in run.stderr
 
 
+def _committed_worktree(repo: Path, *, linked: bool) -> Path:
+    """Create a base commit and optionally check it out in a linked worktree."""
+    subprocess.run(
+        ["git", "-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "base"],
+        check=True,
+    )
+    if not linked:
+        return repo
+    worktree = repo.parent / "linked"
+    subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "--detach", worktree], check=True)
+    return worktree
+
+
+def _hook_git_dir() -> Path:
+    """Read the current worktree's Git directory, dropping only Git's final newline."""
+    result = subprocess.run(["git", "rev-parse", "--git-dir"], text=True, capture_output=True, check=True)
+    return Path(result.stdout[:-1])
+
+
 @pytest.mark.parametrize(
     "linked,index_name", [(False, "next-index-1.lock"), (True, "next-index-1.lock"), (False, "index with newline\n")]
 )
@@ -304,14 +323,7 @@ def test_evidence_uses_the_hook_index_for_a_partial_commit(
     repo: Path, monkeypatch: pytest.MonkeyPatch, linked: bool, index_name: str
 ) -> None:
     """Use the partial commit index in ordinary and linked worktrees."""
-    subprocess.run(
-        ["git", "-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "base"],
-        check=True,
-    )
-    if linked:
-        worktree = repo.parent / "linked"
-        subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "--detach", worktree], check=True)
-        repo = worktree
+    repo = _committed_worktree(repo, linked=linked)
     monkeypatch.chdir(repo)
     (repo / "staged.py").touch()
     subprocess.run(["git", "add", "staged.py"], check=True)
@@ -319,15 +331,51 @@ def test_evidence_uses_the_hook_index_for_a_partial_commit(
     # The default index includes staged.py, but the partial commit excludes it.
     assert _check_file(path) == []
 
-    git_dir = subprocess.run(
-        ["git", "rev-parse", "--git-dir"], text=True, capture_output=True, check=True
-    ).stdout.rstrip("\n")
-    index = Path(git_dir) / index_name
+    index = _hook_git_dir() / index_name
     monkeypatch.setenv("GIT_INDEX_FILE", str(index))
     subprocess.run(["git", "read-tree", "HEAD"], check=True)
     assert index.is_file()
     errors = _check_file(path)
     assert len(errors) == 1 and "'staged.py' must be a tracked file" in errors[0]
+
+
+@pytest.mark.parametrize("hook_in_linked", [True, False], ids=["linked-to-main", "main-to-linked"])
+@pytest.mark.parametrize("evidence", ["hook.py", "config.py"])
+def test_evidence_ignores_another_worktrees_index(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, hook_in_linked: bool, evidence: str
+) -> None:
+    """Each worktree can justify evidence only with its own index, even under a shared .git."""
+    linked = _committed_worktree(repo, linked=True)
+    hook, config = (linked, repo) if hook_in_linked else (repo, linked)
+    (hook / "hook.py").touch()
+    (config / "hook.py").touch()
+    (config / "config.py").touch()
+    subprocess.run(["git", "-C", hook, "add", "hook.py"], check=True)
+    subprocess.run(["git", "-C", config, "add", "config.py"], check=True)
+    monkeypatch.chdir(hook)
+    monkeypatch.setenv("GIT_INDEX_FILE", str(_hook_git_dir() / "index"))
+    path = _exceptions(config / "nested", ("GHSA-a", f"Evidence: {evidence}. Trigger: a fix."))
+    run = _run_files(path)
+    if evidence == "hook.py":
+        assert run.returncode == 1, run.stdout
+        assert "'hook.py' must be a tracked file" in run.stderr
+    else:
+        assert run.returncode == 0, run.stderr
+    assert "using its default index" in run.stderr
+
+
+def test_evidence_preserves_a_trailing_newline_in_the_git_directory(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A symlinked Git directory can end in a newline that belongs to the path."""
+    git_dir = repo / ".git"
+    target = git_dir.replace(repo.parent / "metadata\n")
+    git_dir.symlink_to(target)
+    monkeypatch.setenv("GIT_INDEX_FILE", str(git_dir / "next-index-1.lock"))
+    subprocess.run(["git", "-C", repo, "read-tree", "--empty"], check=True)
+    path = _exceptions(repo, ("GHSA-a", "Evidence: source.py. Trigger: a fix."))
+    errors = _check_file(path)
+    assert len(errors) == 1 and "'source.py' must be a tracked file" in errors[0]
 
 
 @pytest.mark.parametrize("via_symlink", [False, True])

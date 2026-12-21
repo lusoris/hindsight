@@ -55,8 +55,14 @@ select_index() {
     selected_root=$1
     unset GIT_INDEX_FILE
     if [[ -n $hook_index ]]; then
-        git_dir=$(git -C "$1" rev-parse --absolute-git-dir)
-        if [[ $hook_index == "$git_dir/"* ]]; then
+        # Remove only Git's line terminator. The directory itself may end in a newline.
+        git -C "$1" rev-parse --absolute-git-dir | "$python" -c 'from pathlib import Path; import os, sys
+git_dir = os.fsdecode(sys.stdin.buffer.read().removesuffix(b"\n"))
+print(Path(git_dir).resolve(), end="\0")' > "$tmp/git-dir"
+        IFS= read -r -d '' git_dir < "$tmp/git-dir"
+        # Linked worktrees have their own indexes below the main .git/worktrees/.
+        # Both index and next-index-*.lock must be direct children of this Git directory.
+        if [[ ${hook_index%/*} == "$git_dir" ]]; then
             export GIT_INDEX_FILE=$hook_index
         else
             echo "check-osv-config: GIT_INDEX_FILE $hook_index is not in the git directory of $1;" \
