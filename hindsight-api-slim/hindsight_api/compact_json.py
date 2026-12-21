@@ -3,8 +3,8 @@
 Client-reachable payloads (audit request bodies, the graph route) stay off orjson's
 encoder while it is unfixed: every orjson release through 3.13.0 overflows its output
 buffer in ``dumps`` on crafted lists (GHSA-gxwc-9pfr-x84p, GHSA-x24x-6cph-g679). Fork
-divergence from upstream, which encodes both with orjson for CPU; return to it once a
-fixed orjson is locked.
+divergence from upstream, which encodes both with orjson for CPU; orjson is no dependency here until a
+fixed release exists.
 
 The stdlib encoder differs from orjson in four ways this module closes:
 
