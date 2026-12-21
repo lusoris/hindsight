@@ -164,6 +164,37 @@ describe("createHindsightPlugin", () => {
     expect(core2.retain).toHaveBeenCalledExactlyOnceWith(USER_ID, "hello", expect.any(Object));
   });
 
+  describe.each([
+    { core: 1, run: runCore1Evaluator },
+    { core: 2, run: runCore2Evaluator },
+  ])("core $core textless turns", ({ run }) => {
+    it("retains a nonblank reply in the user's bank when enabled", async () => {
+      const evaluator = getEvaluator(
+        createHindsightPlugin({ client, retain: { includeAgentMessages: true } })
+      );
+      await run(evaluator, userMessage(undefined), [agentMessage(" "), agentMessage(" answer ")]);
+      expect(client.retain).toHaveBeenCalledExactlyOnceWith(USER_ID, "answer", expect.any(Object));
+    });
+
+    it("skips a nonblank reply when agent messages are disabled", async () => {
+      const bank = vi.fn(() => USER_ID);
+      const evaluator = getEvaluator(createHindsightPlugin({ client, bank }));
+      await run(evaluator, userMessage(undefined), [agentMessage("answer")]);
+      expect(bank).not.toHaveBeenCalled();
+      expect(client.retain).not.toHaveBeenCalled();
+    });
+
+    it("skips blank replies even when agent messages are enabled", async () => {
+      const bank = vi.fn(() => USER_ID);
+      const evaluator = getEvaluator(
+        createHindsightPlugin({ client, bank, retain: { includeAgentMessages: true } })
+      );
+      await run(evaluator, userMessage("  "), [agentMessage(" "), agentMessage("")]);
+      expect(bank).not.toHaveBeenCalled();
+      expect(client.retain).not.toHaveBeenCalled();
+    });
+  });
+
   describe("core 1 retain evaluator", () => {
     it("retains only the incoming user message by default", async () => {
       const evaluator = getEvaluator(createHindsightPlugin({ client }));
@@ -220,11 +251,22 @@ describe("createHindsightPlugin", () => {
       });
     });
 
-    it("validates only messages that have text", async () => {
+    it("requires message text by default", async () => {
       const evaluator = getEvaluator(createHindsightPlugin({ client }));
       const context = { runtime, options: {} };
       expect(await evaluator.shouldRun({ ...context, message: userMessage("  ") })).toBe(false);
       expect(await evaluator.shouldRun({ ...context, message: userMessage("hi") })).toBe(true);
+    });
+
+    it("rejects textless turns before processing when no reply has text", async () => {
+      const evaluator = getEvaluator(
+        createHindsightPlugin({ client, retain: { includeAgentMessages: true } })
+      );
+      const context = { runtime, message: userMessage(undefined) };
+      await expect(evaluator.shouldRun({ ...context, options: {} })).resolves.toBe(false);
+      await expect(
+        evaluator.shouldRun({ ...context, options: { responses: [agentMessage(" ")] } })
+      ).resolves.toBe(false);
     });
 
     it("skips the agent's own message by default", async () => {
@@ -250,6 +292,7 @@ describe("createHindsightPlugin", () => {
       (client.retain as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("boom"));
       const evaluator = getEvaluator(createHindsightPlugin({ client }));
       await expect(runCore2Evaluator(evaluator, userMessage("hi"))).resolves.toBeUndefined();
+      expect(client.retain).toHaveBeenCalledExactlyOnceWith(USER_ID, "hi", expect.any(Object));
     });
   });
 });

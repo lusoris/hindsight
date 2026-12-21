@@ -34,11 +34,15 @@ export function createHindsightEvaluator(
   };
 
   const hasText = (message: Memory) => Boolean(message.content?.text?.trim());
+  const hasTurnText = (message: Memory, responses?: Memory[]) =>
+    hasText(message) || Boolean(options.includeAgentMessages && responses?.some(hasText));
+
   const retainTurn = async (
     runtime: IAgentRuntime,
     message: Memory,
     responses?: Memory[]
   ): Promise<undefined> => {
+    if (!hasTurnText(message, responses)) return;
     const bankId = resolveBank(bank, message);
     const fromAgent = message.entityId === runtime.agentId;
     const text = message.content?.text?.trim();
@@ -60,7 +64,8 @@ export function createHindsightEvaluator(
 
     // Core 2 runs the processor with the original turn. No model output is needed.
     schema: { type: "object", properties: {} },
-    shouldRun: async ({ message }: { message: Memory }) => hasText(message),
+    shouldRun: ({ message, options }: RetainContext) =>
+      Promise.resolve(hasTurnText(message, options.responses)),
     prompt: () => "",
     resolveOutput: () => ({}),
     processors: [
@@ -70,10 +75,11 @@ export function createHindsightEvaluator(
       },
     ],
 
-    // Core 1 supplies replies as the sixth positional argument.
+    // Core 1 only supplies replies to the handler, so defer the full check to retainTurn.
     alwaysRun: true,
     examples: [],
-    validate: async (_runtime: IAgentRuntime, message: Memory) => hasText(message),
+    validate: (_runtime: IAgentRuntime, message: Memory) =>
+      Promise.resolve(hasText(message) || options.includeAgentMessages === true),
     handler: (
       runtime: IAgentRuntime,
       message: Memory,
