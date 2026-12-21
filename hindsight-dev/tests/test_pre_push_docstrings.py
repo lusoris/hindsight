@@ -38,11 +38,11 @@ def _git(cwd: Path, env: dict[str, str], *args: str) -> subprocess.CompletedProc
 
 def _make_fixture(tmp_path: Path) -> PushFixture:
     """Create a bare origin with one commit on main and a clone using the hooks under test."""
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    # An inherited PRAETORCTL would replace the binary each test chooses.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_") and key != "PRAETORCTL"}
     env["GIT_CONFIG_GLOBAL"] = os.devnull
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["HOME"] = str(tmp_path)
-    env.pop("PRAETORCTL", None)
     origin = tmp_path / "origin.git"
     _git(tmp_path, env, "init", "--bare", "--initial-branch=main", str(origin))
     seed = tmp_path / "seed"

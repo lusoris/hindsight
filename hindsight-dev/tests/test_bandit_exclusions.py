@@ -45,7 +45,7 @@ ALLOWED_SYS_MODULES_ASSIGNMENTS = (ast.Assign,)
 # must require explicit review rather than escaping a list of known dangerous calls.
 ALLOWED_BUILTINS = {"RuntimeError", "all", "any", "dict", "int", "len", "list", "str"}
 
-# All 74 measured attribute names are needed by the fixtures. Checking every
+# All 77 measured attribute names are needed by the fixtures. Checking every
 # attribute also closes paths through local objects, beyond imported-module roots.
 ALLOWED_ATTRIBUTE_NAMES = {
     "CompletedProcess",
@@ -69,6 +69,7 @@ ALLOWED_ATTRIBUTE_NAMES = {
     "devnull",
     "dumps",
     "encode",
+    "env",  # test_pre_push_docstrings.py reads its PushFixture environment.
     "environ",
     "err",
     "exec_module",
@@ -108,6 +109,7 @@ ALLOWED_ATTRIBUTE_NAMES = {
     "returncode",
     "run",
     "search",
+    "skipif",  # test_pre_push_docstrings.py skips the planted case without praetorctl.
     "spec_from_file_location",
     "split",
     "splitlines",
@@ -121,6 +123,7 @@ ALLOWED_ATTRIBUTE_NAMES = {
     "timedelta",
     "util",
     "which",
+    "work",  # test_pre_push_docstrings.py reads its PushFixture clone path.
     "write_bytes",
     "write_text",
 }
