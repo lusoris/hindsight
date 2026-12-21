@@ -38,18 +38,25 @@ path = os.fsdecode(sys.stdin.buffer.read().removesuffix(b"\n"))
 print(Path(path).resolve(), end="\0")'
 }
 
-# Capture the invoking worktree and index before changing directories or
+# Capture the invoking Git directory and index before changing directories or
 # clearing the hook environment. Either path may follow symlinks.
 tmp=$(mktemp -d)
 # Keep cleanup anchored if TMPDIR was relative and discovery changes directory.
 tmp=$(cd "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
 hook_index=
+hook_git_dir=
 hook_root=
 if [[ -n ${GIT_INDEX_FILE:-} ]]; then
     if [[ $(git rev-parse --is-inside-work-tree 2>/dev/null) == true ]]; then
-        git rev-parse --show-toplevel | resolve_git_path > "$tmp/hook-root"
-        IFS= read -r -d '' hook_root < "$tmp/hook-root"
+        git rev-parse --absolute-git-dir | resolve_git_path > "$tmp/hook-git-dir"
+        IFS= read -r -d '' hook_git_dir < "$tmp/hook-git-dir"
+        # With only GIT_DIR set, --show-toplevel names the current directory, so
+        # the worktree root counts only when GIT_WORK_TREE states it.
+        if [[ -n ${GIT_WORK_TREE:-} ]]; then
+            git rev-parse --show-toplevel | resolve_git_path > "$tmp/hook-root"
+            IFS= read -r -d '' hook_root < "$tmp/hook-root"
+        fi
         # Let Git resolve a relative GIT_INDEX_FILE from the worktree root.
         git rev-parse --path-format=absolute --git-path index | resolve_git_path > "$tmp/hook-index"
     else
@@ -83,8 +90,11 @@ select_index() {
     if [[ -n $hook_index ]]; then
         git -C "$1" rev-parse --absolute-git-dir | resolve_git_path > "$tmp/git-dir"
         IFS= read -r -d '' git_dir < "$tmp/git-dir"
-        # Only an index outside every Git directory follows the invoking root.
-        if [[ $index_git_dir == "$git_dir" || ( -z $index_git_dir && $hook_root == "$1" ) ]]; then
+        # An index outside every Git directory belongs to the Git directory that
+        # GIT_DIR names or, without GIT_DIR, to that of the current directory.
+        # Its paths start at GIT_WORK_TREE, so a different root cannot use it.
+        if [[ ${index_git_dir:-$hook_git_dir} == "$git_dir" &&
+            ( -n $index_git_dir || ${hook_root:-$1} == "$1" ) ]]; then
             # Git treats a missing index as an empty listing.
             if [[ ! -f $hook_index ]]; then
                 echo "check-osv-config: missing index file $hook_index" >&2

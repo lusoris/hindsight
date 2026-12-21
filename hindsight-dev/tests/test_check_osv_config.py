@@ -435,6 +435,42 @@ def test_evidence_after_changing_worktrees_with_a_foreign_index(
     assert "using its default index" in run.stderr
 
 
+@pytest.mark.parametrize("origin", ["subdirectory", "other-repo"])
+def test_external_hook_index_follows_the_git_directory(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, origin: str
+) -> None:
+    """GIT_DIR, not the current directory, names the owner of an index outside every Git directory."""
+    linked = _committed_worktree(repo, linked=True)
+    monkeypatch.chdir(linked)
+    git_dir = _hook_git_dir().resolve()
+    external = repo.parent / "external-index"
+    subprocess.run(["git", "read-tree", "HEAD"], check=True, env={**os.environ, "GIT_INDEX_FILE": str(external)})
+    target = linked
+    if origin == "other-repo":
+        target = repo.parent / "other"
+        subprocess.run(["git", "init", "-q", target], check=True)
+    (target / "only-here.py").touch()
+    if origin == "subdirectory":
+        # Staged in the default index only, so falling back to it would pass.
+        subprocess.run(["git", "add", "only-here.py"], check=True)
+        (target / "sub").mkdir()
+        monkeypatch.chdir(target / "sub")
+        evidence = "only-here.py"
+    else:
+        # Listed in the external index but untracked in the other repository.
+        evidence = "nested/data.py"
+        (target / "nested").mkdir()
+        (target / evidence).touch()
+        monkeypatch.chdir(target)
+    path = _exceptions(target, ("GHSA-a", f"Evidence: {evidence}. Trigger: a fix."))
+    monkeypatch.setenv("GIT_DIR", str(git_dir))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(external))
+    run = _run_files(path)
+    assert run.returncode == 1, run.stdout
+    assert f"'{evidence}' must be a tracked file" in run.stderr
+    assert ("using its default index" in run.stderr) == (origin == "other-repo")
+
+
 def test_discovery_ignores_a_foreign_index(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A foreign index cannot hide a staged config from no-argument discovery."""
     # Both indexes list a valid root config, so using the wrong one would pass.
