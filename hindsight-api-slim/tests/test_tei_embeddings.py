@@ -6,6 +6,7 @@ are driven by what actually reaches the client's transport: dropped connections,
 """
 
 import errno
+import json
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from typing import Any
@@ -338,3 +339,50 @@ async def test_session_drops_idle_sockets_before_a_proxy_would(timeout: float, e
         assert session.timeout.sock_read == timeout
     finally:
         await embeddings._session.close()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"[[0.1, NaN]]",
+        b"[[Infinity, 0.2]]",
+        b"[[-Infinity, 0.2]]",
+        b"[[0.1, 0.2]",
+        b'["\xff"]',
+        b"[[1e999, 0.2]]",
+        b"[[0.1, -1e999]]",
+        b"[[1e39, 0.2]]",
+        b"[[100000000000000000000000000000000000000000000000000, 0.2]]",
+        b"[[0.1, -100000000000000000000000000000000000000000000000000]]",
+        b"[[" + b"9" * 5000 + b", 0.2]]",
+    ],
+)
+async def test_malformed_json_is_refused_without_retry(body: bytes) -> None:
+    """NaN and Infinity are not JSON: the stdlib decoder takes them by default, and a vector column must not get them."""
+    attempts = 0
+
+    async def handler(request: web.Request) -> web.Response:
+        nonlocal attempts
+        attempts += 1
+        return web.Response(body=body, content_type="application/json")
+
+    async with _tei(handler, max_retries=2, retry_delay=0) as embeddings:
+        with pytest.raises(json.JSONDecodeError):
+            await embeddings.encode(["a"])
+    assert attempts == 1
+
+
+async def test_vectors_keep_their_exact_values() -> None:
+    async def handler(request: web.Request) -> web.Response:
+        return web.Response(body=b"[[1e-7, -0.012345679]]", content_type="application/json")
+
+    async with _tei(handler) as embeddings:
+        assert await embeddings.encode(["a"]) == [[1e-7, -0.012345679]]
+
+
+async def test_vectors_at_the_float32_edge_and_integer_coordinates_are_kept() -> None:
+    async def handler(request: web.Request) -> web.Response:
+        return web.Response(body=b"[[3.4028234663852886e38, -1e-300, 0, -1]]", content_type="application/json")
+
+    async with _tei(handler) as embeddings:
+        assert await embeddings.encode(["a"]) == [[3.4028234663852886e38, -1e-300, 0, -1]]
