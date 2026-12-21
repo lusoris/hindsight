@@ -9,9 +9,13 @@ import json
 import logging
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import sysconfig
+import tempfile
+import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -278,6 +282,55 @@ def _pin_profile_database(manager: Any, config: dict[str, str], profile: str) ->
     return {**config, _EMBED_DATABASE_URL: own}
 
 
+def _restore_profile_link(path: Path, link: str, target: Path) -> None:
+    """Publish the registered bytes at the target before swapping the original link back into place."""
+    if path.is_symlink() and os.readlink(path) == link:
+        return
+    try:
+        mode = stat.S_IMODE(target.stat().st_mode)
+    except FileNotFoundError:
+        mode = 0o600
+
+    with contextlib.ExitStack() as cleanup:
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as tmp:
+            cleanup.callback(Path(tmp.name).unlink, missing_ok=True)
+            tmp.write(path.read_bytes())
+            tmp.flush()
+            os.chmod(tmp.name, mode)
+            os.fsync(tmp.fileno())
+        pending_link = path.with_name(f".{uuid.uuid4().hex}.tmp")
+        pending_link.symlink_to(link)
+        cleanup.callback(pending_link.unlink, missing_ok=True)
+        os.replace(tmp.name, target)
+        os.replace(pending_link, path)
+
+
+@contextlib.contextmanager
+def _preserve_profile_link(profile: str) -> Iterator[None]:
+    """hindsight-embed 1.3.1 replaces a profile symlink during registration, even on daemon reuse.
+
+    Remove this workaround once the dependency floor reaches a release that writes through
+    the link again, as 0.10.3 did.
+    """
+    path = _embedded_profile_env_path({"profile": profile})
+    try:
+        link = os.readlink(path) if path.is_symlink() else None
+        if link is not None:
+            target = (path.parent / link).resolve()
+    except (OSError, RuntimeError) as exc:
+        logger.warning("Could not inspect Hindsight profile link %s: %s", path, exc)
+        link = None
+
+    try:
+        yield
+    finally:
+        if link is not None:
+            try:
+                _restore_profile_link(path, link, target)
+            except Exception as exc:
+                logger.warning("Could not restore Hindsight profile link %s: %s", path, exc)
+
+
 def _start_daemon(config: dict[str, str], profile: str) -> str:
     """Start (or reuse) the out-of-process daemon for *profile* and return its base URL.
 
@@ -305,10 +358,11 @@ def _start_daemon(config: dict[str, str], profile: str) -> str:
         if manager.is_running(profile):
             return manager.get_url(profile)
         raise
-    if _embed_scrubs_parent_env():
-        started = manager.ensure_running(config, profile)
-    else:
-        started = manager.is_running(profile) or _start_daemon_in_clean_child(config, profile)
+    with _preserve_profile_link(profile):
+        if _embed_scrubs_parent_env():
+            started = manager.ensure_running(config, profile)
+        else:
+            started = manager.is_running(profile) or _start_daemon_in_clean_child(config, profile)
     if not started:
         raise RuntimeError(f"Failed to start the Hindsight daemon for profile {profile!r}")
     return manager.get_url(profile)
@@ -491,8 +545,6 @@ def _validate_profile_env_permissions(profile_env: Path) -> None:
     """Post-write check: owner-only on POSIX (Windows ACLs aren't mode bits; skipped)."""
     if os.name != "posix":
         return
-    import stat
-
     if stat.S_IMODE(profile_env.stat().st_mode) != 0o600:
         with contextlib.suppress(OSError):
             os.chmod(profile_env, 0o600)

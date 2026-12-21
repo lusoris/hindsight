@@ -9,12 +9,12 @@ this venv keeps only a client plus the daemon manager.
 
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
 from hindsight_hermes import embedded
 
 
@@ -167,7 +167,7 @@ def test_the_embed_floor_excludes_daemons_that_cannot_start_on_openai_3():
     assert embed.specifier.contains("1.3.1")
 
 
-def test_the_start_worker_reconciles_the_profile_env_before_the_daemon_boots(monkeypatch, tmp_path):
+def test_the_start_worker_reconciles_the_profile_env_before_the_daemon_boots(monkeypatch, hermes_env):
     """Ordering is load-bearing: the daemon reads the profile .env at boot, so a drifted file must
     be rewritten (and a running daemon stopped) BEFORE the client is built — building it is what
     starts the daemon now. Booting first would pin the stale values for the life of the process.
@@ -180,7 +180,7 @@ def test_the_start_worker_reconciles_the_profile_env_before_the_daemon_boots(mon
 
     monkeypatch.setattr("hindsight_hermes._profile_env_drifted", lambda cfg: True)
     monkeypatch.setattr("hindsight_hermes._may_rewrite_profile_env", lambda cfg: True)
-    monkeypatch.setattr("hindsight_hermes._embedded_profile_env_path", lambda cfg: tmp_path / "p.env")
+    monkeypatch.setattr("hindsight_hermes._embedded_profile_env_path", lambda cfg: hermes_env / "p.env")
     monkeypatch.setattr("hindsight_hermes._materialize_embedded_profile_env", lambda cfg: order.append("rewrote env"))
     monkeypatch.setattr("hindsight_hermes._daemon_is_running", lambda profile: True)
     monkeypatch.setattr("hindsight_hermes._stop_daemon", lambda profile: order.append("stopped daemon"))
@@ -361,6 +361,95 @@ def test_a_rewrite_keeps_the_keys_the_plugin_does_not_own(hermes_env):
         "HINDSIGHT_API_TENANT_API_KEY": "t",
     }
     assert embedded._profile_env_drifted(_CFG) is False
+
+
+@pytest.fixture
+def registering_manager(monkeypatch, hermes_env):
+    """Run embed's real healthy-daemon registration under the fixture HOME, without network or launch."""
+    import hindsight_embed
+
+    manager = hindsight_embed.get_embed_manager()
+    monkeypatch.setattr(manager, "is_running", lambda profile: True)
+    monkeypatch.setattr(hindsight_embed, "get_embed_manager", lambda: manager)
+    monkeypatch.setattr(embedded, "_embed_scrubs_parent_env", lambda: True)
+    return manager
+
+
+_REGISTER_CONFIG = {"HINDSIGHT_API_LLM_MODEL": "gpt"}
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlinks and mode bits")
+@pytest.mark.parametrize("kind", ["absolute", "relative", "dangling", "clean-child", "failed-start"])
+def test_registration_preserves_the_profile_symlink(monkeypatch, hermes_env, registering_manager, kind):
+    """Even a reused daemon registers the profile, seeding missing keys and keeping the user's settings."""
+    path = embedded._embedded_profile_env_path({"profile": "hermes"})
+    target = hermes_env / "managed.env"
+    if kind != "dangling":
+        target.write_text("HINDSIGHT_API_PORT=9100\n", encoding="utf-8")
+        target.chmod(0o640)
+    link = "../.././managed.env" if kind == "relative" else str(target)
+    path.symlink_to(link)
+
+    if kind == "clean-child":
+        import hindsight_embed
+
+        parent = SimpleNamespace(is_running=lambda profile: False, get_url=registering_manager.get_url)
+        monkeypatch.setattr(hindsight_embed, "get_embed_manager", lambda: parent)
+        monkeypatch.setattr(embedded, "_embed_scrubs_parent_env", lambda: False)
+        monkeypatch.setattr(embedded, "_start_daemon_in_clean_child", registering_manager.ensure_running)
+
+    if kind == "failed-start":
+        register = registering_manager.ensure_running
+
+        def fail_after_registration(config, profile):
+            """Raise after the real profile write to exercise exceptional exit."""
+            register(config, profile)
+            raise RuntimeError("launch failed")
+
+        monkeypatch.setattr(registering_manager, "ensure_running", fail_after_registration)
+        with pytest.raises(RuntimeError, match="launch failed"):
+            embedded._start_daemon(_REGISTER_CONFIG, "hermes")
+    else:
+        assert embedded._start_daemon(_REGISTER_CONFIG, "hermes") == registering_manager.get_url("hermes")
+
+    assert path.is_symlink()
+    assert os.readlink(path) == link
+    assert stat.S_IMODE(target.stat().st_mode) == (0o600 if kind == "dangling" else 0o640)
+    values = embedded._load_simple_env(target)
+    assert values["HINDSIGHT_API_LLM_MODEL"] == "gpt"
+    if kind != "dangling":
+        assert values["HINDSIGHT_API_PORT"] == "9100"
+
+
+def test_registration_leaves_the_managers_regular_file_in_place(monkeypatch, registering_manager):
+    """The plugin must leave the exact file installed by create_profile in place for a regular env."""
+    path = _profile_env("HINDSIGHT_API_PORT=9100\n")
+    register = registering_manager.ensure_running
+    installed = []
+
+    def record_registration(config, profile):
+        """Capture the registered file before returning to the plugin."""
+        started = register(config, profile)
+        installed.append(path.lstat())
+        return started
+
+    monkeypatch.setattr(registering_manager, "ensure_running", record_registration)
+    assert embedded._start_daemon(_REGISTER_CONFIG, "hermes") == "http://127.0.0.1:9100"
+    assert os.path.samestat(installed[0], path.lstat())
+    assert embedded._load_simple_env(path)["HINDSIGHT_API_LLM_MODEL"] == "gpt"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlinks")
+def test_unrestorable_profile_keeps_the_registered_file_and_start_result(hermes_env, registering_manager, caplog):
+    """A missing target directory prevents restoration but must leave the new env usable."""
+    path = embedded._embedded_profile_env_path({"profile": "hermes"})
+    target = hermes_env / "missing" / "managed.env"
+    path.symlink_to(target)
+
+    assert embedded._start_daemon(_REGISTER_CONFIG, "hermes") == registering_manager.get_url("hermes")
+    assert not path.is_symlink()
+    assert embedded._load_simple_env(path)["HINDSIGHT_API_LLM_MODEL"] == "gpt"
+    assert str(path) in caplog.text and str(target.parent) in caplog.text
 
 
 def _profile_with_database(tmp_path, env_text: str, *, has_database: bool = True):
