@@ -18,7 +18,11 @@ Both are enabled by default, layer on top of elizaOS's existing memory, and fail
 npm install @vectorize-io/hindsight-eliza @vectorize-io/hindsight-client
 ```
 
-This package targets `@elizaos/core` `^1.7.2` (declared as a peer dependency).
+This plugin supports `@elizaos/core` 1.x from 1.7.2 and 2.x from 2.0.5. The package keeps its Node.js minimum at 22 for Core 1. **Core 2 requires Node.js 24 or newer.** On Core 2, the enabled memory provider runs on every planner turn (`alwaysInResponseState`).
+
+### Security
+
+Use Core 2 to avoid an unpatched dependency. Core 1.7.x pulls in `crypto-browserify`, which depends transitively on `elliptic` ([GHSA-848j-6mx2-7j84](https://osv.dev/vulnerability/GHSA-848j-6mx2-7j84), CVE-2025-14505). This integration no longer carries an OSV exception for `elliptic` because its lockfile resolves Core 2.
 
 ## Usage
 

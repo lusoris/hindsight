@@ -39,6 +39,7 @@ export interface HindsightClient extends HindsightRetainClient {
       budget?: Budget;
       includeEntities?: boolean;
       includeChunks?: boolean;
+      signal?: AbortSignal;
     }
   ): Promise<RecallResponse>;
 }
