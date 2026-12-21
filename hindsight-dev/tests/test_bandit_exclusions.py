@@ -15,11 +15,20 @@ import yaml
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
 
 # The former process-module deny-list missed other import paths to os. These are
-# exactly the imports used by the two excluded files; aliases cannot hide their roots.
+# exactly the imports used by the excluded files; aliases cannot hide their roots.
 ALLOWED_IMPORTS = {"datetime", "importlib.util", "json", "os", "pytest", "re", "shlex", "shutil", "subprocess", "sys"}
 
 # Only these named imports support the fixtures without exposing module aliases or wildcard imports.
-ALLOWED_FROM_IMPORTS = {("__future__", "annotations"), ("dataclasses", "dataclass"), ("pathlib", "Path")}
+ALLOWED_FROM_IMPORTS = {
+    ("__future__", "annotations"),
+    ("dataclasses", "dataclass"),
+    ("http.client", "HTTPException"),
+    ("pathlib", "Path"),
+    ("types", "ModuleType"),
+    ("typing", "Any"),
+    ("unittest.mock", "Mock"),
+    ("unittest.mock", "call"),
+}
 
 # Bound every imported module, including the two-level loader, to measured attributes;
 # allowing only os/subprocess attributes left shutil.os and similar paths unchecked.
@@ -29,7 +38,7 @@ ALLOWED_MODULE_ATTRIBUTES = {
     "importlib.util": {"module_from_spec", "spec_from_file_location"},
     "json": {"dumps", "loads"},
     "os": {"devnull", "environ", "pathsep"},
-    "pytest": {"mark"},
+    "pytest": {"CaptureFixture", "MonkeyPatch", "fixture", "mark", "raises"},
     "re": {"search"},
     "shlex": {"quote", "split"},
     "shutil": {"copy2", "copyfile", "which"},
@@ -43,22 +52,44 @@ ALLOWED_SYS_MODULES_ASSIGNMENTS = (ast.Assign,)
 
 # These are the measured builtin names; dynamic execution and namespace lookup
 # must require explicit review rather than escaping a list of known dangerous calls.
-ALLOWED_BUILTINS = {"RuntimeError", "all", "any", "dict", "int", "len", "list", "str"}
+ALLOWED_BUILTINS = {
+    "OSError",
+    "RuntimeError",
+    "TimeoutError",
+    "ValueError",
+    "all",
+    "any",
+    "dict",
+    "int",
+    "len",
+    "list",
+    "next",
+    "range",
+    "str",
+    "tuple",
+}
 
-# All 74 measured attribute names are needed by the fixtures. Checking every
+# All 99 measured attribute names are needed by the fixtures. Checking every
 # attribute also closes paths through local objects, beyond imported-module roots.
 ALLOWED_ATTRIBUTE_NAMES = {
+    "CaptureFixture",
     "CompletedProcess",
     "MALFORMED_NOSEC",
     "MARKER_RE",
+    "MonkeyPatch",
     # Explicit + keeps the name from matching scanner-suppressions lint; ruff format joins adjacent implicit literals.
     "NO" + "SEC_COMMENT_ONLY",
     "Problem",
     "UNKNOWN_BANDIT_ID",
     "UTC",
+    "__doc__",
     "args",
+    "call_args_list",
     "check_text",
+    "check_triggers",
     "chmod",
+    "client",
+    "close",
     "command",
     "copy2",
     "copyfile",
@@ -69,13 +100,21 @@ ALLOWED_ATTRIBUTE_NAMES = {
     "devnull",
     "dumps",
     "encode",
+    "endswith",
     "environ",
     "err",
+    "errors",
     "exec_module",
     "executable",
     "exists",
+    "extend",
+    "fetch_osv",
     "findall",
+    "fixed_versions",
+    "fixture",
     "get",
+    "getresponse",
+    "http",
     "index",
     "is_dir",  # test_setup_hooks.py checks the surviving hook directory.
     "is_file",  # test_setup_hooks.py checks the surviving pre-commit hook.
@@ -94,31 +133,41 @@ ALLOWED_ATTRIBUTE_NAMES = {
     "module_from_spec",
     "modules",
     "now",
+    "out",
     "parametrize",
     "parent",
     "parents",
     "path",
     "pathsep",
     "quote",
+    "raises",
     "read_text",
     "readouterr",
     "removeprefix",  # test_setup_hooks.py parses Git's worktree listing.
     "replace",
+    "request",
     "resolve",
+    "return_value",
     "returncode",
+    "rstrip",
     "run",
     "search",
+    "setattr",
+    "side_effect",
+    "sleep",
     "spec_from_file_location",
     "split",
     "splitlines",
+    "st_mode",  # test_setup_hooks.py checks the executable permission bits.
     "startswith",
     "stat",  # test_setup_hooks.py reads hook permissions without os.access.
-    "st_mode",  # test_setup_hooks.py checks the executable permission bits.
     "stderr",
     "stdout",
     "strip",  # test_setup_hooks.py trims Git command output.
     "symlink_to",
+    "time",
     "timedelta",
+    "unchecked",
     "util",
     "which",
     "write_bytes",
@@ -129,10 +178,14 @@ ALLOWED_ATTRIBUTE_NAMES = {
 # missed executable= and positional Popen arguments, including positional shell.
 ALLOWED_RUN_KEYWORDS = {"capture_output", "check", "cwd", "env", "text", "timeout"}
 
-# Normalize the reviewed expression with the same unparser so literal quote style cannot affect the comparison.
-REVIEWED_CHECKER_PATH_EXPRESSION = ast.unparse(
-    ast.parse('Path(__file__).resolve().parents[2] / "scripts" / "check-scanner-suppressions.py"', mode="eval").body
-)
+# Normalize each reviewed path and keep it paired with its loader's module name.
+REVIEWED_CHECKER_PATHS = {
+    ast.unparse(ast.parse(f'Path(__file__).resolve().parents[2] / "scripts" / "{filename}"', mode="eval").body): name
+    for filename, name in (
+        ("check-osv-config.py", "check_osv_config"),
+        ("check-scanner-suppressions.py", "check_scanner_suppressions"),
+    )
+}
 
 
 def _is_argv_list(node: ast.expr) -> bool:
@@ -174,37 +227,31 @@ def _modules_assignment_targets(tree: ast.Module) -> set[int]:
     }
 
 
-# The loader exception is for one reviewed file (CodeRabbit 4562538328). Another
+# The loader exception covers only reviewed files (CodeRabbit 4562538328). Another
 # path executes an unreviewed module whose calls bypass the direct subprocess.run contract.
-def _is_reviewed_loader_call(node: ast.AST) -> bool:
-    if not isinstance(node, ast.Call):
-        return False
+def _is_reviewed_loader_call(node: ast.Call, checkers: dict[str, int]) -> bool:
+    """Require the module name paired with the file assigned to CHECKER_PATH."""
     if ast.unparse(node.func) != "importlib.util.spec_from_file_location" or node.keywords or len(node.args) != 2:
         return False
     return (
         isinstance(node.args[0], ast.Constant)
-        and node.args[0].value == "check_scanner_suppressions"
+        and node.args[0].value in checkers
         and isinstance(node.args[1], ast.Name)
         and node.args[1].id == "CHECKER_PATH"
     )
 
 
-def _is_reviewed_checker_path_assignment(node: ast.stmt) -> bool:
-    if not isinstance(node, ast.Assign) or len(node.targets) != 1:
-        return False
-    target = node.targets[0]
-    return (
-        isinstance(target, ast.Name)
-        and target.id == "CHECKER_PATH"
-        and ast.unparse(node.value) == REVIEWED_CHECKER_PATH_EXPRESSION
-    )
-
-
-def _checker_path_targets(tree: ast.Module) -> set[int]:
+def _reviewed_checkers(tree: ast.Module) -> dict[str, int]:
+    """Approve one top-level path binding and its matching loader name."""
     for node in tree.body:
-        if isinstance(node, ast.Assign) and _is_reviewed_checker_path_assignment(node):
-            return {id(node.targets[0])}
-    return set()
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+            continue
+        target = node.targets[0]
+        if isinstance(target, ast.Name) and target.id == "CHECKER_PATH":
+            name = REVIEWED_CHECKER_PATHS.get(ast.unparse(node.value))
+            if name:
+                return {name: id(target)}
+    return {}
 
 
 def _path_import_aliases(tree: ast.Module) -> set[int]:
@@ -218,14 +265,18 @@ def _path_import_aliases(tree: ast.Module) -> set[int]:
 
 
 def _process_start_context(tree: ast.Module) -> ProcessStartContext:
+    """Bind loader permissions to the same reviewed assignment used by the identifier check."""
+    checkers = _reviewed_checkers(tree)
     return ProcessStartContext(
         called={id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)},
         attribute_bases=_approved_attribute_bases(tree),
         modules_assignment_targets=_modules_assignment_targets(tree),
         approved_loader_ids={
-            id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call) and _is_reviewed_loader_call(node)
+            id(node.func)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and _is_reviewed_loader_call(node, checkers)
         },
-        checker_path_targets=_checker_path_targets(tree),
+        checker_path_targets=set(checkers.values()),
         path_import_aliases=_path_import_aliases(tree),
     )
 
@@ -448,6 +499,16 @@ sp.run("git status", shell=True)
             "spec_from_file_location",
         ),
         ("f = importlib.util.spec_from_file_location", "spec_from_file_location"),
+        (
+            'CHECKER_PATH = Path(__file__).resolve().parents[2] / "scripts" / "check-osv-config.py"\n'
+            'importlib.util.spec_from_file_location("check_scanner_suppressions", CHECKER_PATH)',
+            "spec_from_file_location is only allowed",
+        ),
+        (
+            'CHECKER_PATH = Path(__file__).resolve().parents[2] / "scripts" / "check-scanner-suppressions.py"\n'
+            'importlib.util.spec_from_file_location("check_osv_config", CHECKER_PATH)',
+            "spec_from_file_location is only allowed",
+        ),
         (
             "CHECKER_PATH = SUBPROCESS_PATH\n"
             'importlib.util.spec_from_file_location("check_scanner_suppressions", CHECKER_PATH)',

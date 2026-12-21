@@ -43,14 +43,15 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import http.client
 import json
 import os
 import re
 import sys
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
 from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -125,7 +126,7 @@ def check_file(path: Path) -> list[str]:
     return errors
 
 
-OSV_VULN_URL = "https://api.osv.dev/v1/vulns/{}"
+OSV_ID = re.compile(r"[A-Za-z0-9._:-]+")
 MAX_OSV_LOOKUPS = 200
 OsvRecord = dict[str, Any]
 # Fetches one OSV record by id; None when OSV does not serve that id.
@@ -140,18 +141,25 @@ FETCH_BACKOFF_SECONDS = 2.0
 
 def fetch_osv(vid: str) -> OsvRecord | None:
     """Fetch one OSV record, retrying transient failures and returning None for a 404."""
+    # Quoting leaves dots intact, so reject path segments that navigate directories.
+    if not isinstance(vid, str) or not OSV_ID.fullmatch(vid) or vid in (".", ".."):
+        raise ValueError(f"Invalid OSV ID: {vid!r}")
+    path = "/v1/vulns/" + urllib.parse.quote(vid, safe="")
     for attempt in range(1, FETCH_ATTEMPTS + 1):
         try:
-            with urllib.request.urlopen(OSV_VULN_URL.format(vid), timeout=30) as response:
-                return json.load(response)
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404:
+            with closing(http.client.HTTPSConnection("api.osv.dev", timeout=30)) as connection:
+                connection.request("GET", path)
+                with closing(connection.getresponse()) as response:
+                    status = response.status
+                    if 200 <= status < 300:
+                        return json.load(response)
+            if status == 404:
                 return None
-            if exc.code != 429 and exc.code < 500 or attempt == FETCH_ATTEMPTS:
-                raise RuntimeError(f"OSV lookup of {vid} failed: HTTP {exc.code}") from exc
-        except urllib.error.URLError as exc:  # also covers timeouts and TLS errors
+            if attempt == FETCH_ATTEMPTS or not (status == 429 or 500 <= status < 600):
+                raise RuntimeError(f"OSV lookup of {vid} failed: HTTP {status}")
+        except (OSError, http.client.HTTPException) as exc:
             if attempt == FETCH_ATTEMPTS:
-                raise RuntimeError(f"OSV lookup of {vid} failed: {exc.reason}") from exc
+                raise RuntimeError(f"OSV lookup of {vid} failed: {exc}") from exc
         time.sleep(FETCH_BACKOFF_SECONDS * attempt)
     raise AssertionError("unreachable")
 

@@ -30,3 +30,5 @@ engines:
       - "hindsight-dev/tests/test_check_scanner_suppressions.py"
       # category D, entry 2026-11-14, expiry 2027-03-14, rule bandit: B404, B603 and B607 on a test that must run git and scripts/setup-hooks.sh as processes; literal argv lists so the Opengrep subprocess audit sees a static command, git and bash resolved from PATH, no shell, which hindsight-dev/tests/test_bandit_exclusions.py checks
       - "hindsight-dev/tests/test_setup_hooks.py"
+      # category D, entry 2026-12-21, expiry 2027-04-20, rule bandit: B404, B603 and B607 on a test that must run scripts/check-osv-config.sh as a process; literal argv list so the Opengrep subprocess audit sees a static command, bash resolved from PATH, no shell, which hindsight-dev/tests/test_bandit_exclusions.py checks
+      - "hindsight-dev/tests/test_check_osv_config.py"
