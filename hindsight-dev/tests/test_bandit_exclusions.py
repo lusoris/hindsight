@@ -59,17 +59,19 @@ ALLOWED_BUILTINS = {
     "ValueError",
     "all",
     "any",
+    "bool",
     "dict",
     "int",
     "len",
     "list",
     "next",
     "range",
+    "repr",
     "str",
     "tuple",
 }
 
-# All 99 measured attribute names are needed by the fixtures. Checking every
+# All 104 measured attribute names are needed by the fixtures. Checking every
 # attribute also closes paths through local objects, beyond imported-module roots.
 ALLOWED_ATTRIBUTE_NAMES = {
     "CaptureFixture",
@@ -85,6 +87,7 @@ ALLOWED_ATTRIBUTE_NAMES = {
     "__doc__",
     "args",
     "call_args_list",
+    "chdir",
     "check_text",
     "check_triggers",
     "chmod",
@@ -97,6 +100,7 @@ ALLOWED_ATTRIBUTE_NAMES = {
     "cwd",
     "date",
     "datetime",
+    "delenv",
     "devnull",
     "dumps",
     "encode",
@@ -143,6 +147,7 @@ ALLOWED_ATTRIBUTE_NAMES = {
     "raises",
     "read_text",
     "readouterr",
+    "relative_to",
     "removeprefix",  # test_setup_hooks.py parses Git's worktree listing.
     "replace",
     "request",
@@ -153,6 +158,7 @@ ALLOWED_ATTRIBUTE_NAMES = {
     "run",
     "search",
     "setattr",
+    "setenv",
     "side_effect",
     "sleep",
     "spec_from_file_location",
@@ -167,6 +173,7 @@ ALLOWED_ATTRIBUTE_NAMES = {
     "symlink_to",
     "time",
     "timedelta",
+    "touch",
     "unchecked",
     "util",
     "which",

@@ -3,6 +3,8 @@
 #
 #   check-osv-config.sh            check every tracked exception file
 #                                  (CHECK_OSV_API=1: also against OSV)
+#   check-osv-config.sh --files FILE...
+#                                  check specific configs, even across worktrees
 #   check-osv-config.sh BASE [HEAD]
 #                                  fail on gated paths HEAD (default: the
 #                                  checkout) changed since its merge base with
@@ -11,29 +13,88 @@
 #                                  same check from the base branch in CI)
 set -euo pipefail
 
-cd "$(git rev-parse --show-toplevel)"
+scripts=$(cd "$(dirname "$0")" && pwd -P)
+checker=$scripts/check-osv-config.py
 
 # The checker needs Python 3.11+ (tomllib). Prefer the uv environment that
 # scripts/hooks/lint.sh syncs; CI runners carry a new enough python3.
 python=python3
-if [[ -x .venv/bin/python ]]; then
-    python=.venv/bin/python
+if [[ -x "$scripts/../.venv/bin/python" ]]; then
+    python=$scripts/../.venv/bin/python
 fi
 
-if [[ $# -eq 0 ]]; then
-    # Without -r, xargs runs the check once even with no input, and the check
-    # fails when it is given no file.
-    # CHECK_OSV_API=1 (set in CI) also checks each trigger against OSV's
-    # fixed versions; that needs the network, so local hooks leave it off.
-    flags=()
-    if [[ "${CHECK_OSV_API:-0}" == 1 ]]; then
-        flags=(--osv-api)
-    fi
-    # ${flags[@]+...} rather than "${flags[@]}": bash before 4.4 (macOS ships
-    # 3.2) aborts on an empty array expanded under set -u.
-    git ls-files -z -- osv-scanner.toml '**/osv-scanner.toml' | xargs -0 "$python" scripts/check-osv-config.py ${flags[@]+"${flags[@]}"}
-else
+if [[ $# -gt 0 && $1 != --files ]]; then
     # --no-renames lists a renamed file under both names. pipefail turns a
     # failed diff into a failed check instead of an empty, passing list.
-    git diff --no-renames --name-only "$1...${2:-HEAD}" | "$python" scripts/check-osv-config.py --changed
+    cd "$(git rev-parse --show-toplevel)"
+    git diff --no-renames --name-only "$1...${2:-HEAD}" | "$python" "$checker" --changed
+    exit
 fi
+
+# Resolve the hook's index before changing directories. A symlink under .git
+# can point to another worktree's index, so a lexical prefix is insufficient.
+tmp=$(mktemp -d)
+# Keep cleanup anchored if TMPDIR was relative and discovery changes directory.
+tmp=$(cd "$tmp" && pwd -P)
+trap 'rm -rf "$tmp"' EXIT
+hook_index=
+if [[ -n ${GIT_INDEX_FILE:-} ]]; then
+    # Command substitution would strip trailing newlines from a valid filename.
+    "$python" -c 'from pathlib import Path; import sys
+print(Path(sys.argv[1]).resolve(), end="\0")' "$GIT_INDEX_FILE" > "$tmp/hook-index"
+    IFS= read -r -d '' hook_index < "$tmp/hook-index"
+fi
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+
+selected_root=
+select_index() {
+    local git_dir
+    if [[ $selected_root == "$1" ]]; then
+        return
+    fi
+    selected_root=$1
+    unset GIT_INDEX_FILE
+    if [[ -n $hook_index ]]; then
+        git_dir=$(git -C "$1" rev-parse --absolute-git-dir)
+        if [[ $hook_index == "$git_dir/"* ]]; then
+            export GIT_INDEX_FILE=$hook_index
+        else
+            echo "check-osv-config: GIT_INDEX_FILE $hook_index is not in the git directory of $1;" \
+                "using its default index" >&2
+        fi
+    fi
+}
+
+if [[ $# -eq 0 ]]; then
+    root=$(git rev-parse --show-toplevel)
+    cd "$root"
+    select_index "$root"
+    git ls-files -z -- osv-scanner.toml '**/osv-scanner.toml' > "$tmp/configs"
+    while IFS= read -r -d '' file; do
+        set -- "$@" "$file"
+    done < "$tmp/configs"
+else
+    shift
+fi
+
+# Use the same nearest-.git rule for discovery and validation. Finish each
+# listing before invoking the checker so a Git failure cannot pass partial data.
+"$python" "$checker" --roots -- "$@" > "$tmp/roots"
+args=("$checker")
+while IFS= read -r -d '' worktree; do
+    select_index "$worktree"
+    listing=$tmp/index-${#args[@]}
+    if ! git -C "$worktree" ls-files -z > "$listing"; then
+        echo "check-osv-config: cannot list tracked Evidence: paths in $worktree" >&2
+        exit 1
+    fi
+    args+=(--tracked "$worktree" "$listing")
+done < "$tmp/roots"
+
+# CI checks advisory triggers too. Bash before 4.4 aborts on an empty
+# "${flags[@]}" under set -u, so expand the optional flag only when set.
+flags=()
+if [[ "${CHECK_OSV_API:-0}" == 1 ]]; then
+    flags=(--osv-api)
+fi
+"$python" "${args[@]}" ${flags[@]+"${flags[@]}"} -- "$@"

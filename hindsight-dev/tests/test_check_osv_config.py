@@ -16,7 +16,7 @@ from http.client import HTTPException
 from pathlib import Path
 from types import ModuleType
 from typing import Any
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -79,7 +79,71 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return root
 
 
+def _run_files(*paths: Path) -> subprocess.CompletedProcess[str]:
+    """Exercise Git discovery and evidence validation together, always offline."""
+    env = {k: v for k, v in os.environ.items() if k != "CHECK_OSV_API"}
+    return subprocess.run(
+        ["bash", REPO_ROOT / "scripts/check-osv-config.sh", "--files", *paths],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_evidence_without_a_repository_fails(repo: Path) -> None:
+    """A config outside Git cannot borrow the caller's index."""
+    path = _exceptions(repo.parent, ("GHSA-a", "Evidence: source.py. Trigger: a fix."))
+    run = _run_files(path)
+    assert run.returncode == 1
+    assert f"{path}: no .git at or above it" in run.stderr
+
+
+def test_evidence_cannot_borrow_another_roots_tracked_file(repo: Path) -> None:
+    """A second root has the same file on disk but no matching index entry."""
+    other = repo.parent / "other repo"
+    subprocess.run(["git", "init", "-q", other], check=True)
+    (other / "source.py").touch()
+    entry = ("GHSA-a", "Evidence: source.py. Trigger: a fix.")
+    first = _exceptions(repo, entry)
+    second = _exceptions(other, entry)
+    run = _run_files(first, second)
+    assert run.returncode == 1
+    assert str(first) not in run.stderr and str(second) in run.stderr
+    assert "'source.py' must be a tracked file" in run.stderr
+
+
+def test_missing_index_listing_fails(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Without a snapshot the checker cannot infer tracked status from disk."""
+    path = _exceptions(repo, ("GHSA-a", "Evidence: source.py. Trigger: a fix."))
+    monkeypatch.setattr("sys.argv", [str(CHECKER_PATH), str(path)])
+    assert check_mod.main() == 1
+    assert "no index listing" in capsys.readouterr().err
+
+
+def test_truncated_index_listing_fails(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An incomplete NUL record must never establish that evidence is tracked."""
+    path = _exceptions(repo, ("GHSA-a", "Evidence: source.py. Trigger: a fix."))
+    listing = repo / "listing"
+    listing.write_bytes(b"source.py")
+    monkeypatch.setattr("sys.argv", [str(CHECKER_PATH), "--tracked", str(repo), str(listing), str(path)])
+    assert check_mod.main() == 1
+    assert "cannot list tracked" in capsys.readouterr().err
+
+
+def _check_file(path: Path) -> list[str]:
+    """Require the wrapper's exit status to agree with the reported errors."""
+    run = _run_files(path)
+    errors = run.stderr.splitlines()
+    assert run.returncode == (1 if errors else 0), run.stderr
+    return errors
+
+
 def test_minimatch_claim_without_evidence_fails(repo: Path) -> None:
+    """A rationale alone cannot take the place of tracked evidence."""
     path = _exceptions(
         repo / "nested",
         (
@@ -87,18 +151,19 @@ def test_minimatch_claim_without_evidence_fails(repo: Path) -> None:
             "patterns come from trusted local config and build tooling, not request input. Trigger: a fix.",
         ),
     )
-    errors = check_mod.check_file(path)
+    errors = _check_file(path)
     assert len(errors) == 1
     assert errors[0].startswith(f"{path}: IgnoredVulns #1:") and "Evidence:" in errors[0]
 
 
 def test_each_evidence_path_must_exist(repo: Path) -> None:
+    """Check every referenced path and identify the entry containing the missing file."""
     path = _exceptions(
         repo / "nested",
         ("GHSA-a", "Evidence: source.py. Trigger: a fix."),
         ("GHSA-b", "Evidence: source.py line 12; missing.py test_example. Trigger: a fix."),
     )
-    errors = check_mod.check_file(path)
+    errors = _check_file(path)
     assert len(errors) == 1
     assert errors[0].startswith(f"{path}: IgnoredVulns #2:") and "missing.py" in errors[0]
 
@@ -114,13 +179,15 @@ def test_each_evidence_path_must_exist(repo: Path) -> None:
     ],
 )
 def test_malformed_evidence_fails(repo: Path, reason: str) -> None:
+    """Reject missing, repeated and out-of-order evidence clauses."""
     path = _exceptions(repo / "nested", ("GHSA-a", reason))
-    errors = check_mod.check_file(path)
+    errors = _check_file(path)
     assert len(errors) == 1 and "Evidence:" in errors[0]
 
 
 @pytest.mark.parametrize("name", ["absolute", "../outside", "link"])
 def test_evidence_stays_in_the_repository(repo: Path, name: str) -> None:
+    """Reject absolute paths, parent traversal and symlinks escaping the worktree."""
     outside = repo.parent / "outside"
     outside.touch()
     (repo / "link").symlink_to(outside)
@@ -128,94 +195,106 @@ def test_evidence_stays_in_the_repository(repo: Path, name: str) -> None:
     if name == "absolute":
         name = str(repo / "source.py")
     path = _exceptions(repo / "nested", ("GHSA-a", f"Evidence: {name}. Trigger: a fix."))
-    errors = check_mod.check_file(path)
+    errors = _check_file(path)
     assert len(errors) == 1 and name in errors[0]
 
 
 @pytest.mark.parametrize("name", [".", "./.", ".git", ".git/HEAD", "untracked.py", "node_modules", "node_modules/x"])
 def test_evidence_requires_a_tracked_path(repo: Path, name: str) -> None:
+    """The root, Git metadata and untracked paths cannot justify an exception."""
     (repo / "untracked.py").touch()
     (repo / ".gitignore").write_text("node_modules/\n")
     (repo / "node_modules").mkdir()
     (repo / "node_modules" / "x").touch()
     path = _exceptions(repo / "nested", ("GHSA-a", f"Evidence: {name}. Trigger: a fix."))
-    errors = check_mod.check_file(path)
+    errors = _check_file(path)
     assert len(errors) == 1 and repr(name) in errors[0]
 
 
 @pytest.mark.parametrize("target", ["source.py", "nested"])
 def test_tracked_symlink_to_tracked_evidence_passes(repo: Path, target: str) -> None:
+    """Tracked links may point to tracked files or directories containing tracked files."""
     (repo / "link").symlink_to(target)
     subprocess.run(["git", "-C", repo, "add", "link"], check=True)
     path = _exceptions(repo / "nested", ("GHSA-a", "Evidence: link. Trigger: a fix."))
-    assert check_mod.check_file(path) == []
+    assert _check_file(path) == []
 
 
 @pytest.mark.parametrize("target", ["ignored/data.py", "ignored"])
 def test_tracked_symlink_to_ignored_evidence_fails(repo: Path, target: str) -> None:
+    """Tracking the link alone cannot make its ignored target valid."""
     (repo / ".gitignore").write_text("ignored/\n")
     (repo / "ignored").mkdir()
     (repo / "ignored" / "data.py").touch()
     (repo / "link").symlink_to(target)
     subprocess.run(["git", "-C", repo, "add", "link"], check=True)
     path = _exceptions(repo / "nested", ("GHSA-a", "Evidence: link. Trigger: a fix."))
-    errors = check_mod.check_file(path)
+    errors = _check_file(path)
     assert len(errors) == 1 and f"'link' resolves to untracked target '{target}'" in errors[0]
 
 
 def test_untracked_symlink_to_tracked_evidence_fails(repo: Path) -> None:
+    """A valid target cannot make an untracked link valid."""
     (repo / "link").symlink_to("source.py")
     path = _exceptions(repo / "nested", ("GHSA-a", "Evidence: link. Trigger: a fix."))
-    errors = check_mod.check_file(path)
+    errors = _check_file(path)
     assert len(errors) == 1 and "'link' must be a tracked" in errors[0]
 
 
 def test_evidence_through_a_symlinked_directory_names_the_real_path(repo: Path) -> None:
+    """Direct authors to the indexed path when a directory alias hides it."""
     (repo / "nested" / "real.py").touch()
     (repo / "link").symlink_to("nested")
     subprocess.run(["git", "-C", repo, "add", "link", "nested/real.py"], check=True)
     path = _exceptions(repo / "nested", ("GHSA-a", "Evidence: link/real.py. Trigger: a fix."))
-    errors = check_mod.check_file(path)
+    errors = _check_file(path)
     assert len(errors) == 1 and "symlinked directory; name the real path 'nested/real.py'" in errors[0]
 
 
 def test_evidence_uses_the_configs_git_root(repo: Path) -> None:
+    """Absolute and relative config arguments share the same evidence base."""
     path = _exceptions(repo / "nested", ("GHSA-a", "Evidence: source.py line 12; nested. Trigger: a fix."))
-    assert check_mod.check_file(path) == []
-    assert check_mod.check_file(path.relative_to(Path.cwd())) == []
+    assert _check_file(path) == []
+    assert _check_file(path.relative_to(Path.cwd())) == []
 
 
-def test_evidence_reads_the_index_once_per_root(repo: Path) -> None:
+def test_evidence_reads_the_index_once_per_root(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Trace real Git invocations across two files sharing one worktree."""
     entry = ("GHSA-a", "Evidence: source.py; nested; nested/data.py. Trigger: a fix.")
     paths = [_exceptions(repo, entry), _exceptions(repo / "nested", entry)]
-    with patch.object(subprocess, "check_output", wraps=subprocess.check_output) as git:
-        for path in paths:
-            assert check_mod.check_file(path) == []
-        git.assert_called_once()
+    monkeypatch.setenv("GIT_TRACE", "1")
+    run = _run_files(*paths)
+    assert run.returncode == 0, run.stderr
+    assert run.stderr.count("git ls-files -z") == 1
 
 
 def test_evidence_fails_if_git_cannot_read_the_index(repo: Path) -> None:
+    """A broken fixture index must fail before any partial listing is consumed."""
     path = _exceptions(repo / "nested", ("GHSA-a", "Evidence: source.py. Trigger: a fix."))
-    with patch.object(subprocess, "check_output", side_effect=subprocess.CalledProcessError(1, "git")):
-        errors = check_mod.check_file(path)
-    assert len(errors) == 1 and "cannot list tracked" in errors[0]
+    (repo / ".git" / "index").write_bytes(b"broken")
+    run = _run_files(path)
+    assert run.returncode == 1 and "cannot list tracked" in run.stderr
 
 
 def test_evidence_resolves_inside_a_git_hook(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # A pre-commit hook runs with GIT_DIR set; git then reports the current directory as the
-    # work tree, which once made every evidence path look missing during commit.
+    """Resolve evidence against the config root even when hook variables disagree."""
     _exceptions(repo / "nested", ("GHSA-a", "Evidence: source.py. Trigger: a fix."))
     monkeypatch.setenv("GIT_DIR", str(repo / ".git"))
     monkeypatch.setenv("GIT_WORK_TREE", str(repo / "nested"))
     monkeypatch.setenv("GIT_INDEX_FILE", str(repo / "alternate-index"))
     monkeypatch.chdir(repo / "nested")
-    assert check_mod.check_file(Path("osv-scanner.toml")) == []
+    run = _run_files(Path("osv-scanner.toml"))
+    assert run.returncode == 0, run.stderr
+    assert "using its default index" in run.stderr
 
 
-@pytest.mark.parametrize("linked", [False, True])
+@pytest.mark.parametrize(
+    "linked,index_name", [(False, "next-index-1.lock"), (True, "next-index-1.lock"), (False, "index with newline\n")]
+)
 def test_evidence_uses_the_hook_index_for_a_partial_commit(
-    repo: Path, monkeypatch: pytest.MonkeyPatch, linked: bool
+    repo: Path, monkeypatch: pytest.MonkeyPatch, linked: bool, index_name: str
 ) -> None:
+    """Use the partial commit index in ordinary and linked worktrees."""
     subprocess.run(
         ["git", "-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "base"],
         check=True,
@@ -228,22 +307,23 @@ def test_evidence_uses_the_hook_index_for_a_partial_commit(
     (repo / "staged.py").touch()
     subprocess.run(["git", "add", "staged.py"], check=True)
     path = _exceptions(repo / "nested", ("GHSA-a", "Evidence: source.py; staged.py. Trigger: a fix."))
-    # The default index includes staged.py. Cache it before switching to the hook's index.
-    assert check_mod.check_file(path) == []
+    # The default index includes staged.py, but the partial commit excludes it.
+    assert _check_file(path) == []
 
-    git_dir = subprocess.check_output(["git", "rev-parse", "--git-dir"], text=True).rstrip("\n")
-    index = Path(git_dir) / "next-index-1.lock"
+    git_dir = subprocess.run(
+        ["git", "rev-parse", "--git-dir"], text=True, capture_output=True, check=True
+    ).stdout.rstrip("\n")
+    index = Path(git_dir) / index_name
     monkeypatch.setenv("GIT_INDEX_FILE", str(index))
     subprocess.run(["git", "read-tree", "HEAD"], check=True)
     assert index.is_file()
-    errors = check_mod.check_file(path)
+    errors = _check_file(path)
     assert len(errors) == 1 and "'staged.py' must be a tracked file" in errors[0]
 
 
 @pytest.mark.parametrize("via_symlink", [False, True])
-def test_evidence_ignores_a_foreign_index(
-    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], via_symlink: bool
-) -> None:
+def test_evidence_ignores_a_foreign_index(repo: Path, monkeypatch: pytest.MonkeyPatch, via_symlink: bool) -> None:
+    """Report and ignore foreign indexes, including symlinks inside the Git directory."""
     other = repo.parent / "other"
     subprocess.run(["git", "init", "-q", other], check=True)
     (other / "other.py").touch()
@@ -257,17 +337,22 @@ def test_evidence_ignores_a_foreign_index(
         index = link
     monkeypatch.setenv("GIT_INDEX_FILE", str(index))
     path = _exceptions(repo / "nested", ("GHSA-a", "Evidence: source.py. Trigger: a fix."))
-    assert check_mod.check_file(path) == []
+    run = _run_files(path)
+    assert run.returncode == 0, run.stderr
     # The fallback to the default index is named, not silent.
-    assert "is not in the git directory of" in capsys.readouterr().err
+    assert "is not in the git directory of" in run.stderr
 
 
 def test_all_tracked_osv_configs_pass() -> None:
-    files = subprocess.check_output(["git", "ls-files", "-z", "*osv-scanner.toml"], cwd=REPO_ROOT, text=True)
+    """Validate all tracked config files together in one offline run."""
+    files = subprocess.run(
+        ["git", "ls-files", "-z", "*osv-scanner.toml"], cwd=REPO_ROOT, text=True, capture_output=True, check=True
+    ).stdout
     paths = [REPO_ROOT / name for name in files.split("\0") if name]
     assert paths
-    errors = [error for path in paths for error in check_mod.check_file(path)]
-    assert errors == []
+    run = _run_files(*paths)
+    assert run.returncode == 0, run.stderr
+    assert f"{len(paths)} files, 0 errors" in run.stdout
 
 
 @dataclass
@@ -394,42 +479,49 @@ def test_an_id_osv_does_not_serve_is_listed_not_passed_silently(tmp_path: Path) 
     assert result.errors == [] and result.unchecked == [f"{path}: GHSA-a"]
 
 
+def _osv_api_args(repo: Path, *configs: Path) -> list[str]:
+    """Supply the fixture's real Git listing while stubbing OSV in this process."""
+    listing = repo / "listing"
+    listing.write_bytes(subprocess.run(["git", "-C", repo, "ls-files", "-z"], capture_output=True, check=True).stdout)
+    return [str(CHECKER_PATH), "--osv-api", "--tracked", str(repo), str(listing), *(str(path) for path in configs)]
+
+
 def test_main_fetches_once_per_id_per_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Reuse records and 404s across files while checking each trigger independently."""
-    other = tmp_path / "other"
-    other.mkdir()
-    missing = ("GHSA-b", "unreviewed")
-    first = _exceptions(tmp_path, ("GHSA-a", "Trigger: filelock 4.0.9"), missing)
-    second = _exceptions(other, ("GHSA-a", "Trigger: filelock 4.2.1"), missing)
+    other = repo / "nested"
+    missing = ("GHSA-b", "Evidence: source.py. Trigger: review.")
+    first = _exceptions(repo, ("GHSA-a", "Evidence: source.py. Trigger: filelock 4.0.9"), missing)
+    second = _exceptions(other, ("GHSA-a", "Evidence: source.py. Trigger: filelock 4.2.1"), missing)
     records = {"GHSA-a": _record(["4.0.9"]), "GHSA-b": None}
     fetch = Mock(side_effect=lambda vid: records[vid])
     monkeypatch.setattr(check_mod, "fetch_osv", fetch)
-    monkeypatch.setattr("sys.argv", [str(CHECKER_PATH), "--osv-api", str(first), str(second)])
+    monkeypatch.setattr("sys.argv", _osv_api_args(repo, first, second))
     for _ in range(2):
         assert check_mod.main() == 1
         output = capsys.readouterr()
         assert str(second) in output.err and str(first) not in output.err
+        assert "2 files, 1 errors" in output.out
         assert output.out.count("GHSA-b: not served") == 2
     assert fetch.call_args_list == [call("GHSA-a"), call("GHSA-b")] * 2
 
 
 def test_main_limits_distinct_lookups_across_files(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """At the cap a repeat is free, but the next distinct ID must fail before fetching."""
-    other = tmp_path / "other"
-    other.mkdir()
-    entries = [(f"GHSA-{n}", "unreviewed") for n in range(201)]
-    first = _exceptions(tmp_path, *entries[:200])
+    other = repo / "nested"
+    entries = [(f"GHSA-{n}", "Evidence: source.py. Trigger: review.") for n in range(201)]
+    first = _exceptions(repo, *entries[:200])
     second = _exceptions(other, entries[0], entries[200])
     fetch = Mock(return_value=None)
     monkeypatch.setattr(check_mod, "fetch_osv", fetch)
-    monkeypatch.setattr("sys.argv", [str(CHECKER_PATH), "--osv-api", str(first), str(second)])
+    monkeypatch.setattr("sys.argv", _osv_api_args(repo, first, second))
     status = check_mod.main()
     output = capsys.readouterr()
     assert status == 1
+    assert "2 files, 1 errors" in output.out
     assert "OSV lookup limit of 200" in output.err
     assert f"{second}: GHSA-0: not served" in output.out
     assert fetch.call_args_list == [call(vid) for vid, _ in entries[:200]]
@@ -520,5 +612,5 @@ def test_the_wrapper_expands_the_flags_safely_for_old_bash() -> None:
     under set -u; the ${flags[@]+...} form expands to nothing instead. No bash 3.2 here to
     run it, so pin the form."""
     script = (REPO_ROOT / "scripts" / "check-osv-config.sh").read_text()
-    line = next(ln for ln in script.splitlines() if "xargs -0" in ln)
-    assert line.rstrip().endswith('${flags[@]+"${flags[@]}"}')
+    line = next(ln for ln in script.splitlines() if ln.startswith('"$python" "${args[@]}"'))
+    assert line.rstrip().endswith('${flags[@]+"${flags[@]}"} -- "$@"')
