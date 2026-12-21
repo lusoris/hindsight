@@ -1,4 +1,4 @@
-import type { Provider } from "@elizaos/core";
+import type { IAgentRuntime, Memory, Provider, ProviderResult, State } from "@elizaos/core";
 import type { HindsightClient, RecallResult } from "./client.js";
 import { type BankResolver, type RecallOptions, resolveBank } from "./options.js";
 
@@ -24,16 +24,21 @@ export function createHindsightProvider(
   client: HindsightClient,
   bank: BankResolver | undefined,
   options: RecallOptions = {}
-): Provider {
+) {
   const heading = options.heading ?? DEFAULT_HEADING;
 
-  const provider: Provider & { alwaysInResponseState: boolean } = {
+  const provider = {
     name: "HINDSIGHT_MEMORY",
     description:
       "Long-term memories recalled from Hindsight that are relevant to the current message.",
     dynamic: false,
     alwaysInResponseState: true,
-    get: async (_runtime, message, _state, context?: { signal: AbortSignal }) => {
+    get: async (
+      _runtime: IAgentRuntime,
+      message: Memory,
+      _state: State,
+      context?: { signal: AbortSignal }
+    ): Promise<ProviderResult> => {
       const query = message.content?.text?.trim();
       if (!query) {
         return { text: "", values: {}, data: {} };
@@ -63,5 +68,6 @@ export function createHindsightProvider(
       }
     },
   };
-  return provider;
+  // Keep alwaysInResponseState in the inferred type even on Core 1.
+  return provider satisfies Provider;
 }
