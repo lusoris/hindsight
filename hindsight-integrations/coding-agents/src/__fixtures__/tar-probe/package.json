@@ -1,0 +1,6 @@
+{
+  "name": "tar-probe",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Packed and extracted by lockfile-tar test; never installed."
+}

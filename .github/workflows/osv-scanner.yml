@@ -27,6 +27,10 @@ jobs:
       # would drop every exception in that directory; fail on it instead.
       - name: Check exception files
         run: scripts/check-osv-config.sh
+        env:
+          # Also check that each exception's trigger names a release that
+          # fixes its advisory (OSV API).
+          CHECK_OSV_API: "1"
       # The scan reads the pull request's own exception files. Who may
       # change them is checked by osv-exception-approval.yml, which runs from
       # the base branch so a pull request cannot rewrite that check.
