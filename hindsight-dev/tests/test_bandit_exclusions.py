@@ -16,7 +16,19 @@ SOURCE_ROOT = Path(__file__).resolve().parents[2]
 
 # The former process-module deny-list missed other import paths to os. These are
 # exactly the imports used by the excluded files; aliases cannot hide their roots.
-ALLOWED_IMPORTS = {"datetime", "importlib.util", "json", "os", "pytest", "re", "shlex", "shutil", "subprocess", "sys"}
+ALLOWED_IMPORTS = {
+    "datetime",
+    "importlib.util",
+    "json",
+    "os",
+    "pytest",
+    "re",
+    "shlex",
+    "shutil",
+    "ssl",
+    "subprocess",
+    "sys",
+}
 
 # Only these named imports support the fixtures without exposing module aliases or wildcard imports.
 ALLOWED_FROM_IMPORTS = {
@@ -42,6 +54,7 @@ ALLOWED_MODULE_ATTRIBUTES = {
     "re": {"search"},
     "shlex": {"quote", "split"},
     "shutil": {"copy2", "copyfile", "which"},
+    "ssl": {"CERT_REQUIRED"},
     "subprocess": {"CompletedProcess", "run"},
     "sys": {"executable", "modules"},
 }
@@ -71,9 +84,10 @@ ALLOWED_BUILTINS = {
     "tuple",
 }
 
-# All 104 measured attribute names are needed by the fixtures. Checking every
+# All 108 measured attribute names are needed by the fixtures. Checking every
 # attribute also closes paths through local objects, beyond imported-module roots.
 ALLOWED_ATTRIBUTE_NAMES = {
+    "CERT_REQUIRED",
     "CaptureFixture",
     "CompletedProcess",
     "MALFORMED_NOSEC",
@@ -84,10 +98,12 @@ ALLOWED_ATTRIBUTE_NAMES = {
     "Problem",
     "UNKNOWN_BANDIT_ID",
     "UTC",
+    "_TLS",
     "__doc__",
     "args",
     "call_args_list",
     "chdir",
+    "check_hostname",
     "check_text",
     "check_triggers",
     "chmod",
@@ -176,6 +192,7 @@ ALLOWED_ATTRIBUTE_NAMES = {
     "touch",
     "unchecked",
     "util",
+    "verify_mode",
     "which",
     "write_bytes",
     "write_text",

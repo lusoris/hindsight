@@ -26,9 +26,10 @@ requires:
 
 With --osv-api it fetches each distinct advisory once across all files. When
 OSV lists fixes, the entry's "Trigger:" must name a first fixed release for
-an affected package mentioned in the reason, or any affected package if none
-is mentioned. This check is a floor. It does not parse the condition's wording
-to decide whether the exception actually ends at that release.
+an affected package named in the trigger. If the trigger names no affected
+package, compare against those named in the reason, or all affected packages
+if the reason names none. This check is a floor. It does not parse the
+condition's wording to decide whether the exception actually ends at that release.
 
 An id OSV does not serve (an unreviewed GitHub advisory) is listed as unchecked.
 Other API failures and exceeding the lookup limit fail the check. CI runs it
@@ -58,10 +59,11 @@ import http.client
 import json
 import os
 import re
+import ssl
 import sys
 import time
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -223,6 +225,8 @@ def check_file(path: Path, snapshots: dict[Path, TrackedPaths]) -> list[str]:
     return errors
 
 
+# Certificate chain and hostname verification, stated rather than left to the interpreter default.
+_TLS = ssl.create_default_context()
 OSV_ID = re.compile(r"[A-Za-z0-9._:-]+")
 MAX_OSV_LOOKUPS = 200
 OsvRecord = dict[str, Any]
@@ -244,7 +248,8 @@ def fetch_osv(vid: str) -> OsvRecord | None:
     path = "/v1/vulns/" + urllib.parse.quote(vid, safe="")
     for attempt in range(1, FETCH_ATTEMPTS + 1):
         try:
-            with closing(http.client.HTTPSConnection("api.osv.dev", timeout=30)) as connection:
+            # nosemgrep: python.lang.security.audit.httpsconnection-detected.httpsconnection-detected -- the rule flags any HTTPSConnection because old Pythons skipped certificate checks; this passes ssl.create_default_context() explicitly, which verifies the chain and the hostname on every supported Python, to the fixed host api.osv.dev (the urlopen it replaced accepted file:// URLs); category D, expires 2027-04-20, ends when the scanner rule is retired or the fetch moves to an HTTP client library
+            with closing(http.client.HTTPSConnection("api.osv.dev", timeout=30, context=_TLS)) as connection:
                 connection.request("GET", path)
                 with closing(connection.getresponse()) as response:
                     status = response.status
@@ -297,12 +302,21 @@ def fixed_versions(record: OsvRecord) -> dict[str, set[str]]:
 
 
 def names_version(text: str, version: str) -> bool:
-    """Whether *text* names *version* itself, not a longer one it is a prefix or part of."""
-    return re.search(rf"(?<![\w.]){re.escape(version)}(?![\w-]|\.\w)", text) is not None
+    """Match a complete release, excluding fragments of prerelease and build identifiers."""
+    return re.search(rf"(?<![\w.])(?<![\w.][+-]){re.escape(version)}(?![\w-]|\.\w)", text) is not None
+
+
+def named_packages(text: str, packages: Iterable[str]) -> list[str]:
+    """Match whole package names while allowing a sentence to end after the name."""
+    return [
+        name
+        for name in packages
+        if name and re.search(rf"(?<![\w/@.-]){re.escape(name)}(?![\w/-]|\.\w)", text, re.IGNORECASE)
+    ]
 
 
 def check_triggers(path: Path, fetch: Fetch, unchecked: list[str]) -> list[str]:
-    """Check each trigger against the fixes for packages named in its reason."""
+    """Prefer packages named in the trigger, then the reason, then all affected packages."""
     errors: list[str] = []
     try:
         data = tomllib.loads(path.read_text())
@@ -325,11 +339,8 @@ def check_triggers(path: Path, fetch: Fetch, unchecked: list[str]) -> list[str]:
             continue
         reason = str(entry.get("reason", ""))
         # tomllib drops comments, so a package named only there cannot narrow the check.
-        mentioned = [
-            name for name in fixed if name and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", reason, re.IGNORECASE)
-        ]
-        packages = mentioned or fixed.keys()
         trigger = reason.partition("Trigger:")[2]
+        packages = named_packages(trigger, fixed) or named_packages(reason, fixed) or fixed.keys()
         if not any(names_version(trigger, version) for name in packages for version in fixed[name]):
             choices = "; ".join(
                 f"{name or 'unknown package'}: {', '.join(sorted(fixed[name])) or 'no fixed release'}"

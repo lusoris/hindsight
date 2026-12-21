@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import ssl
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -395,15 +396,50 @@ def test_fixed_versions_groups_release_ranges_by_package() -> None:
     assert check_mod.fixed_versions(record) == {"filelock": {"4.0.9", "3.20.4"}, "@scope/other": {"2.1.0"}}
 
 
-@pytest.mark.parametrize("reason", ["FILELOCK capped. Trigger: upgrade to 2.1.0.", "Trigger: FileLock 2.1.0."])
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "FILELOCK capped. Trigger: upgrade to 2.1.0.",
+        "Trigger: FileLock 2.1.0.",
+        "filelock capped by lock. Trigger: filelock>=2.1.0",
+    ],
+)
 def test_another_packages_fix_does_not_count(tmp_path: Path, reason: str) -> None:
-    """Match the affected package anywhere in the reason, including the trigger."""
+    """Prefer a package in the trigger even when the reason also names another one."""
     path = _exceptions(tmp_path, ("GHSA-a", reason))
     record = _record(["4.0.9"])
     record["affected"].extend(_record(["2.1.0"], package="lock")["affected"])
     result = _check(path, {"GHSA-a": record})
     assert len(result.errors) == 1
     assert "filelock" in result.errors[0] and "4.0.9" in result.errors[0] and "2.1.0" not in result.errors[0]
+
+
+def test_version_only_trigger_uses_the_package_in_the_reason(tmp_path: Path) -> None:
+    """A sentence-ending period still leaves the package name intact."""
+    path = _exceptions(tmp_path, ("GHSA-a", "capped by lock. Trigger: 2.1.0"))
+    record = _record(["4.0.9"])
+    record["affected"].extend(_record(["2.1.0"], package="lock")["affected"])
+    assert _check(path, {"GHSA-a": record}).errors == []
+
+
+@pytest.mark.parametrize("package", ["@scope/foo", "@foo", "bar.foo", "bar-foo", "foo/bar", "foo.bar", "foo-bar"])
+def test_package_segments_cannot_supply_a_fix(tmp_path: Path, package: str) -> None:
+    """Only the complete package name can supply a fix for this trigger."""
+    path = _exceptions(tmp_path, ("GHSA-a", f"Trigger: {package}>=4.0.9"))
+    record = _record(["4.0.9"], package="foo")
+    record["affected"].extend(_record(["2.1.0"], package=package)["affected"])
+    result = _check(path, {"GHSA-a": record})
+    assert len(result.errors) == 1
+    assert f"{package}: 2.1.0" in result.errors[0] and "4.0.9" not in result.errors[0]
+
+
+def test_plain_package_name_restricts_the_fix(tmp_path: Path) -> None:
+    """A standalone foo must exclude another package's fix."""
+    path = _exceptions(tmp_path, ("GHSA-a", "capped by foo. Trigger: 2.1.0"))
+    record = _record(["4.0.9"], package="foo")
+    record["affected"].extend(_record(["2.1.0"], package="foo.bar")["affected"])
+    result = _check(path, {"GHSA-a": record})
+    assert len(result.errors) == 1 and "foo: 4.0.9" in result.errors[0]
 
 
 def test_no_whole_package_name_allows_any_fix(tmp_path: Path) -> None:
@@ -449,6 +485,14 @@ def test_trigger_check_documents_its_wording_limit(tmp_path: Path) -> None:
         "upgrade to 4.0.9. Then remove the exception.",
         "filelock 4.0.9 or later, or litellm dropping it",
         "the 3.x backport (3.20.4) or 4.0.9",
+        ">=4.0.9",
+        "(4.0.9)",
+        "glob 4.0.9",
+        "4.0.9",
+        "4.0.9.",
+        "4.0.9,",
+        "-4.0.9",
+        "+4.0.9",
     ],
 )
 def test_a_trigger_naming_a_fixed_version_passes(tmp_path: Path, trigger: str) -> None:
@@ -460,7 +504,17 @@ def test_a_trigger_naming_a_fixed_version_passes(tmp_path: Path, trigger: str) -
 
 @pytest.mark.parametrize(
     "trigger",
-    ["filelock>=14.0.9", "filelock>=4.0.90", "filelock>=4.0.9-rc1", "4.0.9.1", "4.0.9.post1", "4.0.9.rc1", "0.4.0.9"],
+    [
+        "filelock>=14.0.9",
+        "filelock>=4.0.90",
+        "filelock>=4.0.9-rc1",
+        "4.0.9.1",
+        "4.0.9.post1",
+        "4.0.9.rc1",
+        "0.4.0.9",
+        "upgrade to 1.0.0-4.0.9",
+        "upgrade to 1.0.0+4.0.9",
+    ],
 )
 def test_a_longer_version_does_not_count_as_the_fixed_one(tmp_path: Path, trigger: str) -> None:
     """Reject prefixes, suffixes and dotted extensions of the fixed release."""
@@ -562,7 +616,7 @@ def test_fetch_quotes_the_id(https: Mock) -> None:
     connection = https.return_value
     connection.getresponse.return_value = _response(200)
     assert check_mod.fetch_osv("RHSA-2026:ab_1.2") == {"affected": []}
-    assert https.call_args_list == [call("api.osv.dev", timeout=30)]
+    assert https.call_args_list == [call("api.osv.dev", timeout=30, context=check_mod._TLS)]
     assert connection.request.call_args_list == [call("GET", "/v1/vulns/RHSA-2026%3Aab_1.2")]
     assert connection.close.call_args_list == [call()]
 
@@ -591,7 +645,7 @@ def test_fetch_gives_up_after_the_last_attempt_naming_the_id(https: Mock, failur
     https.return_value.getresponse.side_effect = [failure] * 3
     with pytest.raises(RuntimeError, match=f"GHSA-a.*{cause}"):
         check_mod.fetch_osv("GHSA-a")
-    assert https.call_args_list == [call("api.osv.dev", timeout=30)] * 3
+    assert https.call_args_list == [call("api.osv.dev", timeout=30, context=check_mod._TLS)] * 3
     assert check_mod.time.sleep.call_args_list == [call(2.0), call(4.0)]
 
 
@@ -622,3 +676,9 @@ def test_the_wrapper_expands_the_flags_safely_for_old_bash() -> None:
     script = (REPO_ROOT / "scripts" / "check-osv-config.sh").read_text()
     line = next(ln for ln in script.splitlines() if ln.startswith('"$python" "${args[@]}"'))
     assert line.rstrip().endswith('${flags[@]+"${flags[@]}"} -- "$@"')
+
+
+def test_fetch_verifies_certificate_and_hostname() -> None:
+    """The context handed to HTTPSConnection checks the chain and the hostname."""
+    assert check_mod._TLS.verify_mode == ssl.CERT_REQUIRED
+    assert check_mod._TLS.check_hostname is True
