@@ -354,6 +354,7 @@ async def test_session_drops_idle_sockets_before_a_proxy_would(timeout: float, e
         b"[[1e39, 0.2]]",
         b"[[100000000000000000000000000000000000000000000000000, 0.2]]",
         b"[[0.1, -100000000000000000000000000000000000000000000000000]]",
+        b"[[" + b"9" * 5000 + b", 0.2]]",
     ],
 )
 async def test_malformed_json_is_refused_without_retry(body: bytes) -> None:

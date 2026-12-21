@@ -111,7 +111,10 @@ def _parse_float(literal: str) -> float:
 
 def _parse_int(literal: str) -> int:
     """Refuse an integer no float32 coordinate can hold, such as 10**50."""
-    value = int(literal)
+    try:
+        value = int(literal)
+    except ValueError as e:  # past sys.get_int_max_str_digits, far beyond any coordinate
+        raise jsonlib.JSONDecodeError(f"integer of {len(literal)} digits is not a vector coordinate", "", 0) from e
     try:
         as_float = float(value)
     except OverflowError:  # beyond float64, so beyond float32 too
