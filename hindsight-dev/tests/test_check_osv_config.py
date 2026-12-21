@@ -185,6 +185,14 @@ def test_malformed_evidence_fails(repo: Path, reason: str) -> None:
     assert len(errors) == 1 and "Evidence:" in errors[0]
 
 
+@pytest.mark.parametrize("reason", ["Evidence: source.py. Trigger:", "Evidence: source.py. Trigger:   "])
+def test_an_empty_trigger_fails(repo: Path, reason: str) -> None:
+    """A Trigger: clause with nothing after it names no condition that ends the exception."""
+    path = _exceptions(repo / "nested", ("GHSA-a", reason))
+    errors = _check_file(path)
+    assert len(errors) == 1 and "Trigger: clause is empty" in errors[0]
+
+
 @pytest.mark.parametrize("name", ["absolute", "../outside", "link"])
 def test_evidence_stays_in_the_repository(repo: Path, name: str) -> None:
     """Reject absolute paths, parent traversal and symlinks escaping the worktree."""

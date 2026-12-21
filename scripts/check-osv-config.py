@@ -132,9 +132,11 @@ def check_evidence(reason: str, root: Path, where: str, tracked: TrackedPaths) -
     before, marker, rest = reason.partition("Evidence: ")
     if not marker or reason.count("Evidence:") != 1 or not before.endswith(" ") or "Trigger:" in before:
         return [f"{where}: reason must contain exactly one Evidence: clause before Trigger:"]
-    evidence, trigger, _ = rest.partition(". Trigger:")
-    if not trigger:
+    evidence, delimiter, trigger = rest.partition(". Trigger:")
+    if not delimiter:
         return [f"{where}: Evidence: clause must end with '. Trigger:'"]
+    if not trigger.strip():
+        return [f"{where}: Trigger: clause is empty; name the condition that ends the exception"]
 
     problems = (evidence_item_problem(item.partition(" ")[0], root, tracked) for item in evidence.split("; "))
     return [f"{where}: Evidence: {problem}" for problem in problems if problem]
