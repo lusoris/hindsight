@@ -359,10 +359,50 @@ def test_evidence_uses_the_hook_index_for_a_partial_commit(
     assert len(errors) == 1 and "'staged.py' must be a tracked file" in errors[0]
 
 
+@pytest.mark.parametrize("evidence", ["alternate.py", "source.py"])
+def test_evidence_uses_the_invoking_worktrees_alternate_index(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, evidence: str
+) -> None:
+    """Only evidence staged in the caller's alternate index counts, even with a newline in the root."""
+    repo = repo.replace(repo.parent / "worktree\n")
+    monkeypatch.chdir(repo / "nested")
+    (repo / "alternate.py").touch()
+    monkeypatch.setenv("GIT_INDEX_FILE", str(repo.parent / "alternate-index"))
+    subprocess.run(["git", "add", "../alternate.py"], check=True)
+    path = _exceptions(repo / "nested", ("GHSA-a", f"Evidence: {evidence}. Trigger: a fix."))
+    run = _run_files(path)
+    if evidence == "alternate.py":
+        assert run.returncode == 0, run.stderr
+    else:
+        assert run.returncode == 1, run.stdout
+        assert "'source.py' must be a tracked file" in run.stderr
+    assert "using its default index" not in run.stderr
+
+
+@pytest.mark.parametrize("root_name", ["ordinary", "worktree\n"])
+def test_discovery_uses_the_invoking_worktrees_alternate_index(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, root_name: str
+) -> None:
+    """Discover a config and its evidence staged only in a relative index outside the worktree."""
+    repo = repo.replace(repo.parent / root_name)
+    monkeypatch.chdir(repo)
+    monkeypatch.delenv("CHECK_OSV_API", raising=False)
+    _exceptions(repo / "nested", ("GHSA-a", "Evidence: nested/alternate.py. Trigger: a fix."))
+    (repo / "nested" / "alternate.py").touch()
+    monkeypatch.setenv("GIT_INDEX_FILE", "../alternate-index")
+    subprocess.run(["git", "add", "nested/osv-scanner.toml", "nested/alternate.py"], check=True)
+    assert (repo.parent / "alternate-index").is_file()
+    run = subprocess.run(["bash", REPO_ROOT / "scripts/check-osv-config.sh"], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    assert "1 files, 0 errors" in run.stdout
+    assert "using its default index" not in run.stderr
+
+
+@pytest.mark.parametrize("alternate", [False, True], ids=["default", "alternate"])
 @pytest.mark.parametrize("hook_in_linked", [True, False], ids=["linked-to-main", "main-to-linked"])
 @pytest.mark.parametrize("evidence", ["hook.py", "config.py"])
 def test_evidence_ignores_another_worktrees_index(
-    repo: Path, monkeypatch: pytest.MonkeyPatch, hook_in_linked: bool, evidence: str
+    repo: Path, monkeypatch: pytest.MonkeyPatch, hook_in_linked: bool, evidence: str, alternate: bool
 ) -> None:
     """Each worktree can justify evidence only with its own index, even under a shared .git."""
     linked = _committed_worktree(repo, linked=True)
@@ -370,18 +410,22 @@ def test_evidence_ignores_another_worktrees_index(
     (hook / "hook.py").touch()
     (config / "hook.py").touch()
     (config / "config.py").touch()
-    subprocess.run(["git", "-C", hook, "add", "hook.py"], check=True)
     subprocess.run(["git", "-C", config, "add", "config.py"], check=True)
     monkeypatch.chdir(hook)
-    monkeypatch.setenv("GIT_INDEX_FILE", str(_hook_git_dir() / "index"))
+    index = repo.parent / "alternate-index" if alternate else _hook_git_dir() / "index"
+    monkeypatch.setenv("GIT_INDEX_FILE", str(index))
+    subprocess.run(["git", "add", "hook.py"], check=True)
+    own_path = _exceptions(hook / "nested", ("GHSA-a", "Evidence: hook.py. Trigger: a fix."))
     path = _exceptions(config / "nested", ("GHSA-a", f"Evidence: {evidence}. Trigger: a fix."))
-    run = _run_files(path)
+    run = _run_files(own_path, path)
+    assert str(own_path) not in run.stderr
     if evidence == "hook.py":
         assert run.returncode == 1, run.stdout
+        assert str(path) in run.stderr
         assert "'hook.py' must be a tracked file" in run.stderr
     else:
         assert run.returncode == 0, run.stderr
-    assert "using its default index" in run.stderr
+    assert run.stderr.count("using its default index") == 1
 
 
 def test_evidence_preserves_a_trailing_newline_in_the_git_directory(

@@ -31,14 +31,26 @@ if [[ $# -gt 0 && $1 != --files ]]; then
     exit
 fi
 
-# Resolve the hook's index before changing directories. A symlink under .git
-# can point to another worktree's index, so a lexical prefix is insufficient.
+# Remove only Git's line terminator. The directory itself may end in a newline.
+resolve_git_path() {
+    "$python" -c 'from pathlib import Path; import os, sys
+path = os.fsdecode(sys.stdin.buffer.read().removesuffix(b"\n"))
+print(Path(path).resolve(), end="\0")'
+}
+
+# Capture the invoking worktree and index before changing directories or
+# clearing the hook environment. Either path may follow symlinks.
 tmp=$(mktemp -d)
 # Keep cleanup anchored if TMPDIR was relative and discovery changes directory.
 tmp=$(cd "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
 hook_index=
+hook_root=
 if [[ -n ${GIT_INDEX_FILE:-} ]]; then
+    if [[ $(git rev-parse --is-inside-work-tree 2>/dev/null) == true ]]; then
+        git rev-parse --show-toplevel | resolve_git_path > "$tmp/hook-root"
+        IFS= read -r -d '' hook_root < "$tmp/hook-root"
+    fi
     # Command substitution would strip trailing newlines from a valid filename.
     "$python" -c 'from pathlib import Path; import sys
 print(Path(sys.argv[1]).resolve(), end="\0")' "$GIT_INDEX_FILE" > "$tmp/hook-index"
@@ -55,13 +67,15 @@ select_index() {
     selected_root=$1
     unset GIT_INDEX_FILE
     if [[ -n $hook_index ]]; then
-        # Remove only Git's line terminator. The directory itself may end in a newline.
-        git -C "$1" rev-parse --absolute-git-dir | "$python" -c 'from pathlib import Path; import os, sys
-git_dir = os.fsdecode(sys.stdin.buffer.read().removesuffix(b"\n"))
-print(Path(git_dir).resolve(), end="\0")' > "$tmp/git-dir"
+        # Git accepts an index anywhere for the worktree that ran the command.
+        if [[ $hook_root == "$1" ]]; then
+            export GIT_INDEX_FILE=$hook_index
+            return
+        fi
+        # For other roots require a direct child of the resolved Git directory.
+        # A linked worktree's index lives below the main .git/worktrees/.
+        git -C "$1" rev-parse --absolute-git-dir | resolve_git_path > "$tmp/git-dir"
         IFS= read -r -d '' git_dir < "$tmp/git-dir"
-        # Linked worktrees have their own indexes below the main .git/worktrees/.
-        # Both index and next-index-*.lock must be direct children of this Git directory.
         if [[ ${hook_index%/*} == "$git_dir" ]]; then
             export GIT_INDEX_FILE=$hook_index
         else
@@ -72,7 +86,8 @@ print(Path(git_dir).resolve(), end="\0")' > "$tmp/git-dir"
 }
 
 if [[ $# -eq 0 ]]; then
-    root=$(git rev-parse --show-toplevel)
+    git rev-parse --show-toplevel | resolve_git_path > "$tmp/root"
+    IFS= read -r -d '' root < "$tmp/root"
     cd "$root"
     select_index "$root"
     git ls-files -z -- osv-scanner.toml '**/osv-scanner.toml' > "$tmp/configs"
