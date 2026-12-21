@@ -35,8 +35,11 @@ jobs:
       # change them is checked by osv-exception-approval.yml, which runs from
       # the base branch so a pull request cannot rewrite that check.
       # Exits non-zero on any finding the config does not except, and on a
-      # failed scan.
+      # failed scan. It also runs when the exception check failed (say, OSV
+      # now lists a fixed release a trigger does not name), so that run still
+      # reports its lockfile findings; the job fails on the check either way.
       - name: Scan lockfiles
+        if: ${{ !cancelled() }}
         uses: google/osv-scanner-action/osv-scanner-action@b1d267aea5211fa648d9d442fa64b90dbdcbdd36 # v2.7.0
         with:
           scan-args: |-
