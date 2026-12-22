@@ -40,6 +40,14 @@ describe("nextCronRun", () => {
     ["0 0 1 MAR *", "2026-03-01T00:00:00.000Z"],
     ["0 0 * * 1#2", "2026-03-09T00:00:00.000Z"],
     ["0 0 ? * 1#2", "2026-03-09T00:00:00.000Z"],
+    // A day that can be the second Monday leaves every second Monday.
+    ["0 0 8 * 1#2", "2026-03-09T00:00:00.000Z"],
+    ["0 0 8-14 * MON#2", "2026-03-09T00:00:00.000Z"],
+    ["0 0 1,14 3 1#2", "2026-03-09T00:00:00.000Z"],
+    ["0 0 L * MON#5", "2026-03-30T00:00:00.000Z"],
+    // The last day of February is the 28th or the 29th.
+    ["0 0 L 2 6#4", "2026-02-28T00:00:00.000Z"],
+    ["0 0 L 2 2#5", "2028-02-29T00:00:00.000Z"],
     ["0 0 1 * 1", "2026-03-01T00:00:00.000Z"],
     ["0 0 31 2,3 1", "2026-03-02T00:00:00.000Z"],
     ["0 0 L 2 1", "2026-02-28T00:00:00.000Z"],
@@ -91,10 +99,12 @@ describe("nextCronRun", () => {
     "0,H(1-5) * * * *",
     "0 0 * * HL",
     "0 0 1 * 1#2",
-    "0 0 8-14 * MON#2",
+    // The second Monday is never on these days.
+    "0 0 7,15 * 1#2",
     "0 0 L * 1#2",
-    // The server runs this one on second Mondays, cron-parser also on the 8th.
-    "0 0 8 * 1#2",
+    "0 0 L 1,4 1#4",
+    "0 0 29 * 1#4",
+    "0 0 30 2 1#5",
     "0 3 * * 1,1#2",
     "0,0,99 3 * * *",
     "0, 3 * * *",
@@ -180,7 +190,12 @@ describe("nextCronRun", () => {
     ["0 3 */10 * *", "At 03:00 AM, on day 1, 11, 21, and 31 of the month"],
     ["0 3 * 1,7 *", "At 03:00 AM, only in January and July"],
     ["0 3 * * 1#02", "At 03:00 AM, on the second Monday of the month"],
+    ["0 3 8 * 1#2", "At 03:00 AM, on the second Monday of the month"],
   ])("describes %j the way the server runs it", (expr, description) => {
     expect(cronstrue.toString(describableCron(expr))).toBe(description);
+  });
+
+  it.each(["0 3 * *", "0 3 * * * 0 2027"])("refuses the field count of %j", (expr) => {
+    expect(() => describableCron(expr)).toThrow("Invalid refresh schedule");
   });
 });

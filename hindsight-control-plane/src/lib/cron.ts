@@ -12,6 +12,7 @@ const FIELDS: { min: number; max: number; names?: string[] }[] = [
   { min: 0, max: 59 },
 ];
 const DAY_OF_MONTH = 2;
+const MONTH = 3;
 const DAY_OF_WEEK = 4;
 const SECOND = 5;
 
@@ -34,7 +35,7 @@ function invalid(): never {
 function toNumber(value: string, index: number): number {
   const { min, max, names } = FIELDS[index];
   const named = names?.indexOf(value.toLowerCase()) ?? -1;
-  const number = named >= 0 ? named + min : /^\d+$/.test(value) ? Number(value) : NaN;
+  const number = named >= 0 ? named + min : /^\d+$/.exec(value) ? Number(value) : NaN;
   const inRange = number >= min && number <= (index === DAY_OF_WEEK ? 7 : max);
   return inRange ? number : invalid();
 }
@@ -78,6 +79,21 @@ function joinFields(fields: string[]): string {
   return [...fields.slice(SECOND), ...fields.slice(0, SECOND)].join(" ");
 }
 
+/** Whether a day of the month can be the nth weekday: the second one is always on day 8 to 14. */
+function canMeetNthWeekday(expanded: string[]): boolean {
+  const nth = Number(expanded[DAY_OF_WEEK].split("#")[1]);
+  const days = expanded[DAY_OF_MONTH].split(",");
+  const months = expanded[MONTH] === "*" ? MONTHS.map((_, i) => i + 1) : expanded[MONTH].split(",");
+  return months.some((month) => {
+    const longest = CronMonth.daysInMonth[Number(month) - 1];
+    // The last day of February is the 28th or the 29th.
+    const lastDays = longest === 29 ? [28, 29] : [longest];
+    return days
+      .flatMap((day) => (day === "L" ? lastDays : Number(day)))
+      .some((day) => day <= longest && Math.ceil(day / 7) === nth);
+  });
+}
+
 /**
  * Rewrite the fields to the values the server's croniter reads from them.
  * cron-parser reads several forms differently: repeated values, `5-5`, weekday
@@ -86,7 +102,7 @@ function joinFields(fields: string[]): string {
 function expandFields(fields: string[]): string[] {
   // croniter takes 7 for Sunday only in an expression without a second.
   if (fields.length > SECOND && /(?:^|[,-])0*7(?!\d)/.test(fields[DAY_OF_WEEK])) return invalid();
-  return fields.map((field, index) => {
+  const expanded = fields.map((field, index) => {
     const isDay = index === DAY_OF_MONTH || index === DAY_OF_WEEK;
     if (isDay && field === "?") return "*";
     if (index === DAY_OF_WEEK && field.includes("#")) {
@@ -113,6 +129,14 @@ function expandFields(fields: string[]): string[] {
     const list = [...values].sort((a, b) => a - b).map(String);
     return [...list, ...last].join(",");
   });
+
+  // With a day of the month and an nth weekday (1#2), croniter runs on every
+  // such weekday if the two can fall on the same date, and never otherwise.
+  if (expanded[DAY_OF_WEEK].includes("#") && expanded[DAY_OF_MONTH] !== "*") {
+    if (!canMeetNthWeekday(expanded)) return invalid();
+    expanded[DAY_OF_MONTH] = "*";
+  }
+  return expanded;
 }
 
 const EVERY_WEEKDAY = "0,1,2,3,4,5,6";
@@ -161,17 +185,12 @@ export function parseRefreshCron(cron: string) {
   const parsed = CronExpressionParser.parse(joinFields(expandFields(splitFields(cron))), {
     tz: "UTC",
   });
-  const { dayOfMonth, dayOfWeek, month } = parsed.fields;
-  // With an nth weekday (1#2) and a day of the month, cron-parser matches
-  // either one. The server never runs on the day of the month alone.
-  const mixesNthWeekday = dayOfWeek.nthDay > 0 && !dayOfMonth.isWildcard;
+  const { dayOfMonth, month } = parsed.fields;
   // For a day that none of the months has (31 February), cron-parser falls back
   // to the weekday. The server never runs such a schedule.
   const firstDay = Math.min(...dayOfMonth.values.map((day) => (day === "L" ? 1 : day)));
   const longestMonth = Math.max(...month.values.map((m) => CronMonth.daysInMonth[m - 1]));
-  if (mixesNthWeekday || firstDay > longestMonth) {
-    invalid();
-  }
+  if (firstDay > longestMonth) invalid();
   return parsed;
 }
 

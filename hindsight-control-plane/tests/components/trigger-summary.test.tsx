@@ -24,7 +24,7 @@ describe("TriggerSummary schedules", () => {
     expect(screen.getByText("triggerFullRefreshChip: At 04:00:30 AM")).toBeTruthy();
   });
 
-  it.each(["@weekdays", "0 3 */1 * MON#2", "0 0 31 2 1"])(
+  it.each(["@weekdays", "0 3 1 * MON#2", "0 0 31 2 1"])(
     "shows the invalid schedule %s as typed",
     (cron) => {
       const form = triggerFormFromTrigger({
