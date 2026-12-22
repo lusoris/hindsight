@@ -378,6 +378,121 @@ def registering_manager(monkeypatch, hermes_env):
 _REGISTER_CONFIG = {"HINDSIGHT_API_LLM_MODEL": "gpt"}
 
 
+def test_last_profile_assignment_wins(hermes_env):
+    """Keep the last raw value and decode only that assignment."""
+    path = _profile_env("X=first\nexport X='last'\n")
+    assert embedded._load_simple_env(path) == {"X": "last"}
+    assert embedded._load_simple_env(path, unquote=False) == {"X": "'last'"}
+
+
+@pytest.mark.parametrize("linked", [False, True])
+@pytest.mark.parametrize("route", ["reuse", "clean-child", "failed-start"])
+def test_registration_preserves_quoted_values(monkeypatch, hermes_env, registering_manager, linked, route):
+    """Repeated registration must keep the original decoded value and the manager's additions."""
+    from hindsight_embed.profile_manager import parse_env_file
+
+    raw = """'"quoted"'"""
+    path = _profile_env(f"export HINDSIGHT_API_X={raw}\nHINDSIGHT_API_PORT=9100\nHINDSIGHT_API_Y='  spaced  '\n")
+    if linked:
+        target = path.rename(hermes_env / "managed.env")
+        path.symlink_to(target)
+    path.chmod(0o600)
+    register = registering_manager.ensure_running
+    installed = []
+
+    def register_once(config, profile):
+        """Record the published inode and simulate a failure after registration."""
+        register(config, profile)
+        installed.append(path.stat())
+        if route == "failed-start":
+            raise RuntimeError("launch failed")
+        return True
+
+    if route == "clean-child":
+        import hindsight_embed
+
+        parent = SimpleNamespace(is_running=lambda profile: False, get_url=registering_manager.get_url)
+        monkeypatch.setattr(hindsight_embed, "get_embed_manager", lambda: parent)
+        monkeypatch.setattr(embedded, "_embed_scrubs_parent_env", lambda: False)
+        monkeypatch.setattr(embedded, "_start_daemon_in_clean_child", register_once)
+    else:
+        monkeypatch.setattr(registering_manager, "ensure_running", register_once)
+
+    for _ in range(2):
+        if route == "failed-start":
+            with pytest.raises(RuntimeError, match="launch failed"):
+                embedded._start_daemon(_REGISTER_CONFIG, "hermes")
+        else:
+            embedded._start_daemon(_REGISTER_CONFIG, "hermes")
+        values = parse_env_file(path)
+        assert values["HINDSIGHT_API_X"] == '"quoted"'
+        assert values["HINDSIGHT_API_Y"] == "  spaced  "
+        assert values["HINDSIGHT_API_LLM_MODEL"] == "gpt"
+        assert f"HINDSIGHT_API_X={raw}\n" in path.read_text(encoding="utf-8")
+        assert path.is_symlink() == linked
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert not os.path.samestat(installed[-1], path.stat())
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_registration_sees_the_first_database_choice_after_a_bom(monkeypatch, hermes_env, registering_manager, linked):
+    """The daemon must see the same first key as Hermes before it chooses a database."""
+    from hindsight_embed.profile_manager import parse_env_file
+
+    choice = "pg0://chosen"
+    path = _profile_env(f"\ufeff{embedded._EMBED_DATABASE_URL}={choice}\nHINDSIGHT_API_PORT=9100\n")
+    if linked:
+        target = path.rename(hermes_env / "managed.env")
+        path.symlink_to(target)
+    monkeypatch.setenv(embedded._API_DATABASE_URL, "pg0://inherited")
+    assert embedded._load_simple_env(path)[embedded._EMBED_DATABASE_URL] == choice
+    register = registering_manager.ensure_running
+
+    def check_database(config, profile):
+        """Check the manager's actual inputs before registration can rewrite the file."""
+        values = parse_env_file(path)
+        assert registering_manager.resolve_database_url(profile, {**values, **config}) == choice, values
+        return register(config, profile)
+
+    monkeypatch.setattr(registering_manager, "ensure_running", check_database)
+    embedded._start_daemon(_REGISTER_CONFIG, "hermes")
+    assert path.is_symlink() == linked
+    assert parse_env_file(path)[embedded._EMBED_DATABASE_URL] == choice
+
+
+@pytest.mark.parametrize("running", [True, False])
+def test_a_bom_that_cannot_be_removed_only_blocks_a_launch(monkeypatch, registering_manager, running):
+    """A healthy daemon is reused. A new one would ignore the database chosen on the first line, so none starts."""
+    path = _profile_env(f"\ufeff{embedded._EMBED_DATABASE_URL}=pg0://chosen\nHINDSIGHT_API_PORT=9100\n")
+
+    def refuse(target, content):
+        """Stand in for a file and directory that both refuse the write."""
+        raise PermissionError("cannot write")
+
+    monkeypatch.setattr(embedded, "_write_link_target", refuse)
+    monkeypatch.setattr(registering_manager, "is_running", lambda profile: running)
+    monkeypatch.setattr(registering_manager, "ensure_running", lambda *args: pytest.fail("must not register"))
+    if running:
+        assert embedded._start_daemon(_REGISTER_CONFIG, "hermes") == registering_manager.get_url("hermes")
+    else:
+        with pytest.raises(PermissionError):
+            embedded._start_daemon(_REGISTER_CONFIG, "hermes")
+    assert path.read_bytes().startswith(b"\xef\xbb\xbf")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlinks")
+def test_registration_repairs_a_profile_link_loop(registering_manager, caplog):
+    """A link that leads nowhere is not worth putting back: the registered file must stay readable."""
+    path = embedded._embedded_profile_env_path({"profile": "hermes"})
+    path.symlink_to(path)
+    with embedded._preserve_profile_env("hermes"):
+        path.unlink()
+        path.write_text("HINDSIGHT_API_LLM_MODEL=gpt\n", encoding="utf-8")
+    assert not path.is_symlink()
+    assert embedded._load_simple_env(path)["HINDSIGHT_API_LLM_MODEL"] == "gpt"
+    assert str(path) in caplog.text
+
+
 @pytest.mark.skipif(os.name != "posix", reason="symlinks and mode bits")
 @pytest.mark.parametrize("kind", ["absolute", "relative", "dangling", "clean-child", "failed-start"])
 def test_registration_preserves_the_profile_symlink(monkeypatch, hermes_env, registering_manager, kind):
@@ -423,7 +538,9 @@ def test_registration_preserves_the_profile_symlink(monkeypatch, hermes_env, reg
 
 def test_registration_leaves_the_managers_regular_file_in_place(monkeypatch, registering_manager):
     """The plugin must leave the exact file installed by create_profile in place for a regular env."""
-    path = _profile_env("HINDSIGHT_API_PORT=9100\n")
+    # create_profile normalizes the port to an integer. That deliberate change must win,
+    # and removing the quotes around plain doesn't change how it is read.
+    path = _profile_env("HINDSIGHT_API_PORT=' 9100 '\nHINDSIGHT_API_X='plain'\n")
     register = registering_manager.ensure_running
     installed = []
 
@@ -436,20 +553,154 @@ def test_registration_leaves_the_managers_regular_file_in_place(monkeypatch, reg
     monkeypatch.setattr(registering_manager, "ensure_running", record_registration)
     assert embedded._start_daemon(_REGISTER_CONFIG, "hermes") == "http://127.0.0.1:9100"
     assert os.path.samestat(installed[0], path.lstat())
+    assert embedded._load_simple_env(path)["HINDSIGHT_API_PORT"] == "9100"
     assert embedded._load_simple_env(path)["HINDSIGHT_API_LLM_MODEL"] == "gpt"
 
 
+@pytest.fixture
+def managed_profile(hermes_env, registering_manager):
+    """Give the real manager a profile linked into a separately managed directory."""
+    path = embedded._embedded_profile_env_path({"profile": "hermes"})
+    target = hermes_env / "managed" / "profile.env"
+    target.parent.mkdir()
+    target.write_text("HINDSIGHT_API_PORT=9100\nHINDSIGHT_API_X='\"quoted\"'\n", encoding="utf-8")
+    target.chmod(0o640)
+    path.symlink_to(target)
+    return path, target
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="root bypasses POSIX write permissions")
+@pytest.mark.parametrize("writable", [True, False])
+def test_registration_in_a_read_only_directory(managed_profile, caplog, writable):
+    """An existing writable target needs no directory writes. A read-only one must survive unchanged."""
+    path, target = managed_profile
+    if not writable:
+        target.chmod(0o440)
+    before = target.stat()
+    original = target.read_bytes()
+    target.parent.chmod(0o555)
+    try:
+        assert embedded._start_daemon(_REGISTER_CONFIG, "hermes") == "http://127.0.0.1:9100"
+    finally:
+        target.parent.chmod(0o755)
+    assert path.is_symlink() and path.resolve() == target
+    assert os.path.samestat(before, target.stat())
+    assert before.st_mode == target.stat().st_mode
+    if writable:
+        assert embedded._load_simple_env(target)["HINDSIGHT_API_LLM_MODEL"] == "gpt"
+        assert embedded._load_simple_env(target)["HINDSIGHT_API_X"] == '"quoted"'
+        assert "not saved" not in caplog.text
+    else:
+        assert target.read_bytes() == original
+        assert "Could not restore the previous contents" not in caplog.text
+        assert str(path) in caplog.text and "registered settings were not saved" in caplog.text
+        assert "gpt" not in caplog.text and "quoted" not in caplog.text
+
+
+@pytest.mark.parametrize("failure", ["none", "short", "error", "rollback"])
+def test_registration_when_target_replace_fails(monkeypatch, managed_profile, caplog, failure):
+    """A refused rename falls back to writing in place, rolling back short or failed writes."""
+    path, target = managed_profile
+    original = target.read_bytes()
+    replace = os.replace
+    write = Path.write_bytes
+    read = Path.read_bytes
+    attempts = []
+
+    def refuse_target_swap(src, dst):
+        """Let the manager register normally, refusing only the final target swap."""
+        if Path(dst) == target:
+            raise PermissionError("cannot replace")
+        return replace(src, dst)
+
+    def partial_write(self, data):
+        """Damage the file on the first attempt so rollback has real work to do."""
+        if self == target:
+            attempts.append(data)
+            if len(attempts) == 1 and failure != "none":
+                written = write(self, data[:4])
+                if failure == "error":
+                    raise OSError("simulated failure with quoted value")
+                return written
+            if failure == "rollback":
+                raise OSError("rollback denied")
+        return write(self, data)
+
+    def read_before_write(self):
+        """A damaged target may not be readable again until rollback succeeds."""
+        if self == target and failure == "error" and len(attempts) == 1:
+            raise OSError("cannot read damaged file")
+        return read(self)
+
+    monkeypatch.setattr(os, "replace", refuse_target_swap)
+    monkeypatch.setattr(Path, "write_bytes", partial_write)
+    monkeypatch.setattr(Path, "read_bytes", read_before_write)
+    embedded._start_daemon(_REGISTER_CONFIG, "hermes")
+    assert path.is_symlink() and path.resolve() == target
+    assert list(target.parent.iterdir()) == [target]
+    assert stat.S_IMODE(target.stat().st_mode) == 0o640
+    if failure == "none":
+        assert embedded._load_simple_env(path)["HINDSIGHT_API_LLM_MODEL"] == "gpt"
+        assert embedded._load_simple_env(path)["HINDSIGHT_API_X"] == '"quoted"'
+    else:
+        assert len(attempts) == 2 and attempts[1] == original
+        if failure == "rollback":
+            assert "Could not restore the previous contents" in caplog.text
+        else:
+            assert target.read_bytes() == original
+        assert str(path) in caplog.text and "registered settings were not saved" in caplog.text
+        assert "quoted" not in caplog.text and "gpt" not in caplog.text
+
+
+def test_failed_link_restore_cleans_both_temporary_files(monkeypatch, managed_profile):
+    """Both the staged target and pending link must disappear if neither swap can finish."""
+    path, target = managed_profile
+    replace = os.replace
+
+    def refuse_swaps(src, dst):
+        """Refuse restoration only, after create_profile has replaced the link."""
+        if Path(dst) == target or (Path(dst) == path and Path(src).is_symlink()):
+            raise PermissionError("cannot replace")
+        return replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", refuse_swaps)
+    embedded._start_daemon(_REGISTER_CONFIG, "hermes")
+    assert not path.is_symlink()
+    assert embedded._load_simple_env(path)["HINDSIGHT_API_LLM_MODEL"] == "gpt"
+    assert list(target.parent.iterdir()) == [target]
+    assert not list(path.parent.glob("*.tmp"))
+
+
+def test_registered_target_is_published_before_the_link(monkeypatch, managed_profile):
+    """There must be no instant at which the restored link exposes the old target."""
+    path, target = managed_profile
+    replace = os.replace
+    published = []
+
+    def record_link_swap(src, dst):
+        """Observe the target at the moment the link becomes visible."""
+        if Path(dst) == path and Path(src).is_symlink():
+            published.append(target.read_bytes())
+        return replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", record_link_swap)
+    embedded._start_daemon(_REGISTER_CONFIG, "hermes")
+    assert published == [target.read_bytes()]
+    assert b"HINDSIGHT_API_LLM_MODEL=gpt\n" in published[0]
+
+
 @pytest.mark.skipif(os.name != "posix", reason="symlinks")
-def test_unrestorable_profile_keeps_the_registered_file_and_start_result(hermes_env, registering_manager, caplog):
-    """A missing target directory prevents restoration but must leave the new env usable."""
+def test_missing_target_directory_keeps_the_link_and_start_result(hermes_env, registering_manager, caplog):
+    """Keep the original dangling link even if registration cannot create its destination."""
     path = embedded._embedded_profile_env_path({"profile": "hermes"})
     target = hermes_env / "missing" / "managed.env"
     path.symlink_to(target)
 
     assert embedded._start_daemon(_REGISTER_CONFIG, "hermes") == registering_manager.get_url("hermes")
-    assert not path.is_symlink()
-    assert embedded._load_simple_env(path)["HINDSIGHT_API_LLM_MODEL"] == "gpt"
+    assert path.is_symlink() and path.readlink() == target
+    assert not target.exists()
     assert str(path) in caplog.text and str(target.parent) in caplog.text
+    assert "registered settings were not saved" in caplog.text and "gpt" not in caplog.text
 
 
 def _profile_with_database(tmp_path, env_text: str, *, has_database: bool = True):
@@ -639,6 +890,20 @@ def _run_embedded_setup(monkeypatch, hermes_home):
     setup.run_setup(provider, str(hermes_home), {"memory": {}})
 
 
+def test_setup_passes_the_raw_profile_fallback_to_materialization(monkeypatch, hermes_env):
+    """Check setup's handoff before the writer can independently recover the raw key."""
+    from hindsight_hermes import setup
+
+    raw = """'"saved"'"""
+    _profile_env(f"HINDSIGHT_API_LLM_API_KEY={raw}\n")
+    received = []
+    monkeypatch.setattr(
+        setup, "_materialize_embedded_profile_env", lambda config, *, llm_api_key: received.append(llm_api_key)
+    )
+    _run_embedded_setup(monkeypatch, hermes_env)
+    assert received == [raw]
+
+
 @pytest.mark.parametrize("saved_in", ["hermes", "profile"])
 def test_setup_keeps_a_saved_llm_key_as_written(monkeypatch, hermes_env, saved_in):
     """A key that itself starts and ends with a quote, kept through a blank prompt: decoding and saving it back
@@ -648,7 +913,7 @@ def test_setup_keeps_a_saved_llm_key_as_written(monkeypatch, hermes_env, saved_i
     profile = embedded._embedded_profile_env_path({"profile": "hermes"})
     profile.parent.mkdir(parents=True, exist_ok=True)
     if saved_in == "hermes":
-        hermes_env_file.write_text(f"HINDSIGHT_LLM_API_KEY={line}\n", encoding="utf-8")
+        hermes_env_file.write_text(f"HINDSIGHT_LLM_API_KEY={line}\n", encoding="utf-8-sig")
     else:
         profile.write_text(f"HINDSIGHT_API_LLM_API_KEY={line}\n", encoding="utf-8")
 

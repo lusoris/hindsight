@@ -15,6 +15,7 @@ import sys
 import sysconfig
 import tempfile
 import uuid
+from codecs import BOM_UTF8
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -282,53 +283,125 @@ def _pin_profile_database(manager: Any, config: dict[str, str], profile: str) ->
     return {**config, _EMBED_DATABASE_URL: own}
 
 
-def _restore_profile_link(path: Path, link: str, target: Path) -> None:
-    """Publish the registered bytes at the target before swapping the original link back into place."""
-    if path.is_symlink() and os.readlink(path) == link:
-        return
-    try:
-        mode = stat.S_IMODE(target.stat().st_mode)
-    except FileNotFoundError:
-        mode = 0o600
-
+def _replace_profile_bytes(target: Path, content: bytes, mode: int = 0o600) -> None:
+    """Publish a complete file in one rename, removing the staged file on any failure."""
     with contextlib.ExitStack() as cleanup:
         with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as tmp:
             cleanup.callback(Path(tmp.name).unlink, missing_ok=True)
-            tmp.write(path.read_bytes())
+            tmp.write(content)
             tmp.flush()
             os.chmod(tmp.name, mode)
             os.fsync(tmp.fileno())
+        os.replace(tmp.name, target)
+
+
+def _rollback_profile_write(target: Path, previous: bytes) -> None:
+    """Try to restore the saved bytes even if the damaged file can no longer be read."""
+    with contextlib.suppress(OSError):
+        if target.write_bytes(previous) == len(previous):
+            return
+    # Both opens can fail on a read-only file without changing a single byte.
+    with contextlib.suppress(OSError):
+        if target.read_bytes() == previous:
+            return
+    logger.warning("Could not restore the previous contents of %s", target)
+
+
+def _write_link_target(target: Path, content: bytes) -> None:
+    """Keep the managed file's mode, falling back to an in-place write in a read-only directory."""
+    try:
+        mode = stat.S_IMODE(target.stat().st_mode)
+    except FileNotFoundError:
+        # A dangling link has no file to update in place.
+        _replace_profile_bytes(target, content)
+        return
+    try:
+        _replace_profile_bytes(target, content, mode)
+    except OSError:
+        previous = target.read_bytes()
+        try:
+            if target.write_bytes(content) != len(content):
+                raise OSError("Incomplete profile write")
+        except OSError:
+            _rollback_profile_write(target, previous)
+            raise
+
+
+def _restore_profile_link(path: Path, link: str, target: Path, content: bytes) -> None:
+    """Publish the registered bytes at the target before swapping the original link back into place."""
+    with contextlib.ExitStack() as cleanup:
         pending_link = path.with_name(f".{uuid.uuid4().hex}.tmp")
         pending_link.symlink_to(link)
         cleanup.callback(pending_link.unlink, missing_ok=True)
-        os.replace(tmp.name, target)
+        try:
+            _write_link_target(target, content)
+        except OSError:
+            logger.warning("Hindsight profile %s: registered settings were not saved to %s", path, target)
         os.replace(pending_link, path)
 
 
-@contextlib.contextmanager
-def _preserve_profile_link(profile: str) -> Iterator[None]:
-    """hindsight-embed 1.3.1 replaces a profile symlink during registration, even on daemon reuse.
+def _restore_profile_quotes(content: bytes, quoted: dict[str, tuple[str, str]]) -> bytes:
+    """Undo only a lossy decode by embed's renderer, keeping its template and intentional edits."""
+    lines = content.decode("utf-8").splitlines(keepends=True)
+    for index, key, value in _env_assignments(lines):
+        if key in quoted:
+            raw, decoded = quoted[key]
+            if value == decoded:
+                lines[index] = lines[index].replace("=" + value, "=" + raw, 1)
+    return "".join(lines).encode("utf-8")
 
-    Remove this workaround once the dependency floor reaches a release that writes through
-    the link again, as 0.10.3 did.
-    """
+
+def _strip_profile_bom(profile: str) -> None:
+    """Remove a UTF-8 BOM from the profile env. hindsight-embed reads the file as plain UTF-8, so the BOM would
+    become part of the first key, and a database chosen there would be ignored by the daemon but not by Hermes."""
     path = _embedded_profile_env_path({"profile": profile})
-    try:
-        link = os.readlink(path) if path.is_symlink() else None
-        if link is not None:
-            target = (path.parent / link).resolve()
-    except (OSError, RuntimeError) as exc:
-        logger.warning("Could not inspect Hindsight profile link %s: %s", path, exc)
-        link = None
+    if not path.exists():
+        return
+    content = path.read_bytes()
+    if content.startswith(BOM_UTF8):
+        _write_link_target(path.resolve(), content.removeprefix(BOM_UTF8))
 
+
+@contextlib.contextmanager
+def _preserve_profile_env(profile: str) -> Iterator[None]:
+    """Protect links and quoted values across hindsight-embed 1.3.1 registration, including daemon reuse.
+
+    Registration there replaces a linked profile env with a plain file and writes decoded values without their
+    quotes. Remove this workaround once the dependency floor reaches a release that does neither."""
+    path = _embedded_profile_env_path({"profile": profile})
+    target = path
+    link = None
+    before = b""
+    try:
+        if path.is_symlink():
+            found = os.readlink(path)
+            target = (path.parent / found).resolve()
+            if target.is_symlink():  # a loop: Python 3.13 and later return it instead of raising
+                raise OSError("symlink loop")
+            link = found
+        if path.exists():
+            before = path.read_bytes()
+    except (OSError, RuntimeError):  # RuntimeError: a loop on Python before 3.13
+        logger.warning("Could not inspect Hindsight profile env %s", path)
+
+    quoted = {}
+    for key, raw in _parse_simple_env(before.decode("utf-8", errors="replace"), unquote=False).items():
+        decoded = _unquote_env_value(raw)
+        if raw != decoded and _unquote_env_value(decoded.strip()) != decoded:
+            quoted[key] = (raw, decoded)
     try:
         yield
     finally:
-        if link is not None:
-            try:
-                _restore_profile_link(path, link, target)
-            except Exception as exc:
-                logger.warning("Could not restore Hindsight profile link %s: %s", path, exc)
+        try:
+            if (link is not None or quoted) and not path.is_symlink():
+                registered = path.read_bytes()
+                content = _restore_profile_quotes(registered, quoted) if quoted else registered
+                if link is not None:
+                    _restore_profile_link(path, link, target, content)
+                elif content != registered:
+                    _replace_profile_bytes(path, content)
+        except (OSError, UnicodeError):
+            logger.warning("Could not restore Hindsight profile env %s (target %s)", path, target)
 
 
 def _start_daemon(config: dict[str, str], profile: str) -> str:
@@ -350,15 +423,17 @@ def _start_daemon(config: dict[str, str], profile: str) -> str:
 
     manager = get_embed_manager()
     try:
+        _strip_profile_bom(profile)
         config = _pin_profile_database(manager, config, profile)
     except OSError:
-        # The profile env cannot be read (say, mode 000), so whether to pin is unknown. A daemon that answers is
+        # The profile env cannot be read (say, mode 000), so whether to pin is unknown, or its BOM cannot be
+        # removed, so the daemon would miss a database chosen on the first line. A daemon that answers is
         # reused, as it was before the pin existed; one is never launched unpinned, so with none running the
         # error stands.
         if manager.is_running(profile):
             return manager.get_url(profile)
         raise
-    with _preserve_profile_link(profile):
+    with _preserve_profile_env(profile):
         if _embed_scrubs_parent_env():
             started = manager.ensure_running(config, profile)
         else:
@@ -399,17 +474,28 @@ def _load_simple_env(path, *, unquote: bool = True) -> dict[str, str]:
     included, for a rewrite that must hand the daemon the same text it would have read."""
     if not path.exists():
         return {}
+    return _parse_simple_env(path.read_text(encoding="utf-8-sig", errors="replace"), unquote=unquote)
+
+
+def _parse_simple_env(text: str, *, unquote: bool) -> dict[str, str]:
+    """Read the last assignment of each key from one snapshot."""
     env: dict[str, str] = {}
-    for raw in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
-        line = raw.strip()
+    for _, key, value in _env_assignments(text.splitlines()):
+        value = value.strip()
+        env[key] = _unquote_env_value(value) if unquote else value
+    return env
+
+
+def _env_assignments(lines: list[str]) -> Iterator[tuple[int, str, str]]:
+    """Yield the line index, key and literal text after '=' so quoted whitespace can be recovered."""
+    for index, raw in enumerate(lines):
+        line = raw.rstrip("\r\n").lstrip()
         if line.startswith("export "):
             line = line[len("export ") :]
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, value = line.split("=", 1)
-        value = value.strip()
-        env[key.strip()] = _unquote_env_value(value) if unquote else value
-    return env
+        yield index, key.strip(), value
 
 
 def _unquote_env_value(value: str) -> str:
