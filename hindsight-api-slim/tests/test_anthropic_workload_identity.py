@@ -15,8 +15,9 @@ _WIF_ENV = ("ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID", "ANTHRO
 def no_anthropic_env(monkeypatch, tmp_path):
     for name in (*_WIF_ENV, "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "ANTHROPIC_CONFIG_DIR"):
         monkeypatch.delenv(name, raising=False)
-    # The SDK prefers a profile in ~/.config/anthropic to the federation variables.
+    # The SDK looks for profiles below HOME (APPDATA on Windows), and an active one wins over the federation variables.
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
 
 
 def test_key_still_required_without_federation(no_anthropic_env):
