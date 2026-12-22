@@ -38,6 +38,13 @@ path = os.fsdecode(sys.stdin.buffer.read().removesuffix(b"\n"))
 print(Path(path).resolve(), end="\0")'
 }
 
+# Print the NUL-terminated names in the first file that the second does not list.
+drop_names() {
+    "$python" -c 'from pathlib import Path; import sys
+names, dropped = (Path(arg).read_bytes().split(b"\0") for arg in sys.argv[1:])
+sys.stdout.buffer.write(b"".join(name + b"\0" for name in names if name and name not in dropped))' "$1" "$2"
+}
+
 # Capture the invoking Git directory and index before changing directories or
 # clearing the hook environment. Either path may follow symlinks.
 tmp=$(mktemp -d)
@@ -144,7 +151,11 @@ while IFS= read -r -d '' worktree; do
     fi
     select_index "$worktree"
     listing=$tmp/index-${#args[@]}
-    if ! git -C "$worktree" ls-files -z > "$listing"; then
+    # ls-files also names files marked with "git add -N", which the next commit
+    # will not contain. diff-files reports exactly those as added, so drop them.
+    if ! git -C "$worktree" ls-files -z > "$tmp/index-names" ||
+        ! git -C "$worktree" diff-files --diff-filter=A --name-only -z > "$tmp/intent-to-add" ||
+        ! drop_names "$tmp/index-names" "$tmp/intent-to-add" > "$listing"; then
         echo "check-osv-config: cannot list tracked Evidence: paths in $worktree" >&2
         exit 1
     fi

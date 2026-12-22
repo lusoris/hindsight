@@ -243,6 +243,28 @@ def test_evidence_requires_a_tracked_path(repo: Path, name: str) -> None:
     assert len(errors) == 1 and repr(name) in errors[0]
 
 
+@pytest.mark.parametrize("name", ["planned/new.py", "planned"])
+def test_evidence_added_with_intent_only_fails(repo: Path, name: str) -> None:
+    """git add -N lists a file that the next commit will not contain; staging it makes it count."""
+    (repo / "planned").mkdir()
+    (repo / "planned" / "new.py").write_text("x = 1\n")
+    subprocess.run(["git", "-C", repo, "add", "-N", "planned/new.py"], check=True)
+    path = _exceptions(repo / "nested", ("GHSA-a", f"Evidence: {name}. Trigger: a fix."))
+    run = _run_files(path)
+    assert run.returncode == 1 and f"{name!r} must be a tracked file" in run.stderr
+    subprocess.run(["git", "-C", repo, "add", "planned/new.py"], check=True)
+    run = _run_files(path)
+    assert run.returncode == 0, run.stderr
+
+
+def test_changed_and_empty_staged_evidence_still_counts(repo: Path) -> None:
+    """Only intent-to-add entries are dropped, not staged files that differ on disk or are empty."""
+    (repo / "source.py").write_text("changed = True\n")
+    path = _exceptions(repo / "nested", ("GHSA-a", "Evidence: source.py; nested/data.py. Trigger: a fix."))
+    run = _run_files(path)
+    assert run.returncode == 0, run.stderr
+
+
 @pytest.mark.parametrize("target", ["source.py", "nested"])
 def test_tracked_symlink_to_tracked_evidence_passes(repo: Path, target: str) -> None:
     """Tracked links may point to tracked files or directories containing tracked files."""
