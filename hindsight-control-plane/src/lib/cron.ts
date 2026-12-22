@@ -2,15 +2,29 @@ import { CronExpressionParser, CronMonth } from "cron-parser";
 
 const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 const WEEKDAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+// Minute, hour, day of month, month, weekday, and an optional second.
 const FIELDS: { min: number; max: number; names?: string[] }[] = [
   { min: 0, max: 59 },
   { min: 0, max: 23 },
   { min: 1, max: 31 },
   { min: 1, max: 12, names: MONTHS },
   { min: 0, max: 6, names: WEEKDAYS },
+  { min: 0, max: 59 },
 ];
 const DAY_OF_MONTH = 2;
 const DAY_OF_WEEK = 4;
+const SECOND = 5;
+
+/** The aliases that the server's croniter knows. cron-parser has others. */
+const ALIASES = new Map([
+  ["@midnight", "0 0 * * *"],
+  ["@hourly", "0 * * * *"],
+  ["@daily", "0 0 * * *"],
+  ["@weekly", "0 0 * * 0"],
+  ["@monthly", "0 0 1 * *"],
+  ["@yearly", "0 0 1 1 *"],
+  ["@annually", "0 0 1 1 *"],
+]);
 
 function invalid(): never {
   throw new Error("Invalid refresh schedule");
@@ -49,28 +63,46 @@ function addValues(part: string, index: number, values: Set<number>): void {
   }
 }
 
+/** Split an expression into its five or six fields, minute first. */
+function splitFields(cron: string): string[] {
+  const expr = cron.trim();
+  const fields = (ALIASES.get(expr.toLowerCase()) ?? expr).split(/\s+/);
+  // croniter also takes a year as a seventh field. cron-parser has none.
+  return fields.length === 5 || fields.length === 6 ? fields : invalid();
+}
+
+/** Join fields for cron-parser and cronstrue, which read the second first. */
+function joinFields(fields: string[]): string {
+  return [...fields.slice(SECOND), ...fields.slice(0, SECOND)].join(" ");
+}
+
 /**
- * Rewrite the five fields to the values the server's croniter reads from them.
+ * Rewrite the fields to the values the server's croniter reads from them.
  * cron-parser reads several forms differently: repeated values, `5-5`, weekday
- * steps without an end, and lists with a wildcard. `L` and `#` are left to it.
+ * steps without an end, and lists with a wildcard. `L` and a single `#` are left to it.
  */
 function expandFields(fields: string[]): string[] {
+  // croniter takes 7 for Sunday only in an expression without a second.
+  if (fields.length > SECOND && /(?:^|[,-])0*7(?!\d)/.test(fields[DAY_OF_WEEK])) return invalid();
   return fields.map((field, index) => {
     const isDay = index === DAY_OF_MONTH || index === DAY_OF_WEEK;
     if (isDay && field === "?") return "*";
+    if (index === DAY_OF_WEEK && field.includes("#")) {
+      // cron-parser also takes `*#2`. The server does not.
+      return /^\w+#\d$/.test(field) ? field : invalid();
+    }
     const parts = field.split(",");
     const isLast = (part: string) => index === DAY_OF_MONTH && /^L$/i.test(part);
-    const isNth = (part: string) => index === DAY_OF_WEEK && part.includes("#");
     const values = new Set<number>();
     for (const part of parts) {
-      if (!isLast(part) && !isNth(part)) addValues(part, index, values);
+      if (!isLast(part)) addValues(part, index, values);
     }
-    if (parts.some(isNth)) return field;
     if (parts.includes("*")) return "*";
 
     const { min, max } = FIELDS[index];
     const last = parts.some(isLast) ? ["L"] : [];
-    const isFull = values.size === max - min + 1 && last.length === 0;
+    // croniter counts L as one more value here.
+    const isFull = values.size + last.length === max - min + 1;
     // croniter reads a full list of days as a wildcard only when the other day
     // field has one. Otherwise the two day fields are combined.
     const otherDay = fields[index === DAY_OF_WEEK ? DAY_OF_MONTH : DAY_OF_WEEK];
@@ -82,28 +114,19 @@ function expandFields(fields: string[]): string[] {
 
 /** The expression to describe in words: as typed, unless a field is unusual. */
 export function describableCron(cron: string): string {
-  const fields = cron.trim().split(/\s+/);
-  if (fields.length !== FIELDS.length) return cron.trim();
+  const fields = splitFields(cron);
   const expanded = expandFields(fields);
   // A wildcard in a list, `5-5` and `1/2` are described differently from how
   // the server runs them.
   const unusual = /\*,|,\*|(?:^|,)(?:(\w+)-\1(?!\w)|\w+\/)/;
-  return fields.map((field, i) => (unusual.test(field) ? expanded[i] : field)).join(" ");
+  return joinFields(fields.map((field, i) => (unusual.test(field) ? expanded[i] : field)));
 }
 
 /** Parse a refresh schedule in UTC, throwing on invalid expressions. */
 export function parseRefreshCron(cron: string) {
-  const expr = cron.trim();
-  const fields = expr.split(/\s+/, 5);
-  const isAlias = fields.length === 1 && expr.startsWith("@");
-  // cron-parser fills missing fields and randomizes H. The server requires
-  // five or more fields for non-aliases and supplies no hash_id for H.
-  if (!isAlias && (fields.length < 5 || /(?:^|[^a-z])H/i.test(expr))) {
-    invalid();
-  }
-  const all = expr.split(/\s+/);
-  const expanded = all.length === FIELDS.length ? expandFields(all).join(" ") : expr;
-  const parsed = CronExpressionParser.parse(expanded, { tz: "UTC" });
+  const parsed = CronExpressionParser.parse(joinFields(expandFields(splitFields(cron))), {
+    tz: "UTC",
+  });
   const { dayOfMonth, dayOfWeek, month } = parsed.fields;
   // With an nth weekday (1#2) and a day of the month, cron-parser matches
   // either one. The server never runs on the day of the month alone.

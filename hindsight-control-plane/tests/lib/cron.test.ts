@@ -22,6 +22,16 @@ describe("nextCronRun", () => {
     ["0 3 * * THU", "2026-02-26T03:00:00.000Z"],
     ["@daily", "2026-02-24T00:00:00.000Z"],
     ["@hourly", "2026-02-23T13:00:00.000Z"],
+    ["@Midnight", "2026-02-24T00:00:00.000Z"],
+    ["@weekly", "2026-03-01T00:00:00.000Z"],
+    ["@monthly", "2026-03-01T00:00:00.000Z"],
+    ["@yearly", "2027-01-01T00:00:00.000Z"],
+    ["@annually", "2027-01-01T00:00:00.000Z"],
+    // The server reads the second from the sixth field, cron-parser from the first.
+    ["0 0 12 * * 1", "2026-03-12T00:00:01.000Z"],
+    ["0 3 * * * 30,30", "2026-02-24T03:00:30.000Z"],
+    ["0 3 * * 1/7 0", "2026-03-02T03:00:00.000Z"],
+    ["0 3 * * 7#2", "2026-03-08T03:00:00.000Z"],
     ["0 0 ? * 1", "2026-03-02T00:00:00.000Z"],
     ["0 0 1 MAR *", "2026-03-01T00:00:00.000Z"],
     ["0 0 * * 1#2", "2026-03-09T00:00:00.000Z"],
@@ -45,6 +55,8 @@ describe("nextCronRun", () => {
     ["0 3 *,L * 1,1", "2026-03-02T03:00:00.000Z"],
     ["0 3 L,*/1 * 1", "2026-02-24T03:00:00.000Z"],
     ["0 3 L,*/1 * */3", "2026-02-24T03:00:00.000Z"],
+    // 30 days and L count as a full list.
+    ["0 3 1-30,L * */3", "2026-02-25T03:00:00.000Z"],
     ["0 3 */30 * 0-7", "2026-03-01T03:00:00.000Z"],
     ["0 3 */30 * 0,1-7", "2026-03-01T03:00:00.000Z"],
     // A list with a wildcard, and a full range next to `*`, are wildcards.
@@ -93,6 +105,18 @@ describe("nextCronRun", () => {
     // The server wraps a backwards range. cron-parser never accepted one.
     "0 3 * * 5-2",
     "0 3 * * 5L",
+    "@weekdays",
+    "@secondly",
+    "0 3 * * *#2",
+    "0 3 * * 1#6",
+    "0 3 * * 8#1",
+    "0 3 * * * 60",
+    "0 3 * * * ?",
+    // With a second, the server does not take 7 for Sunday.
+    "0 3 * * 7 0",
+    "0 3 * * 1,5-7 0",
+    // The server accepts a year, cron-parser does not.
+    "0 3 * * * 0 2027",
     "0 0 31 2 1",
     "0 0 31 4,6 1",
   ])("returns null for %j", (expr) => {
@@ -120,6 +144,8 @@ describe("nextCronRun", () => {
     ["0 3 5-5 * *", "At 03:00 AM"],
     ["*,0 3 * * *", "Every minute, between 03:00 AM and 03:59 AM"],
     ["0 3 * * 1/2", "At 03:00 AM, only on Monday, Wednesday, and Friday"],
+    ["@Midnight", "At 12:00 AM"],
+    ["0 3 * * * 30", "At 03:00:30 AM"],
   ])("describes %j the way the server runs it", (expr, description) => {
     expect(cronstrue.toString(describableCron(expr))).toBe(description);
   });

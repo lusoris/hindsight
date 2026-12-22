@@ -3,6 +3,7 @@
 import { useId, useState, type ReactNode } from "react";
 import { useTranslations } from "next-intl";
 import cronstrue from "cronstrue";
+import { describableCron } from "@/lib/cron";
 import { CalendarClock, FilePenLine, FileText, Hand, Zap } from "lucide-react";
 import { client, type TagGroup, type TagsMatch } from "@/lib/api";
 import { cn } from "@/lib/utils";
@@ -228,7 +229,7 @@ function CronField({
 // "0 * * * *" -> "Every hour"; the raw expression when cronstrue can't read it.
 function describeCron(cron: string): string {
   try {
-    return cronstrue.toString(cron, { throwExceptionOnParseError: true });
+    return cronstrue.toString(describableCron(cron), { throwExceptionOnParseError: true });
   } catch {
     return cron;
   }
