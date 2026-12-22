@@ -113,35 +113,44 @@ function expandFields(fields: string[]): string[] {
   });
 }
 
-// The forms with several values that cronstrue describes the way the server runs
-// them: `*/5`, `1-9/2`, and lists of values and ranges. A range has two numbers or
-// two names, so that HAS_WHOLE_CYCLE finds the ones that start at their end.
-const RANGE = "(?:(?:0|[1-9]\\d?)-(?:0|[1-9]\\d?)|[A-Z]+-[A-Z]+)";
-const DESCRIBED_AS_TYPED = new RegExp(
-  `^(?:(?:\\*|${RANGE})/\\d+|(?:${RANGE}|\\w+)(?:,(?:${RANGE}|\\w+))*)$`
-);
-const HAS_WHOLE_CYCLE = /(?:^|,)(\w+)-\1(?!\w)/;
 const EVERY_WEEKDAY = "0,1,2,3,4,5,6";
 const DAYS_1_TO_30 = Array.from({ length: 30 }, (_, i) => `${i + 1},`).join("");
 
+/** Shorten an expanded field for its description: `*\/15`, or `1-5,10` for runs of values. */
+function shorten(field: string, index: number): string {
+  const parts = field.split(",");
+  const { min, max } = FIELDS[index];
+  const values = parts.map(Number);
+  const step = values[1] - values[0];
+  const isStep =
+    values.length > 2 &&
+    index !== DAY_OF_WEEK &&
+    values[values.length - 1] + step > max &&
+    values.every((value, i) => value === min + i * step);
+  if (isStep) return `*/${step}`;
+
+  const runs: string[][] = [];
+  for (const part of parts) {
+    const run = runs[runs.length - 1];
+    if (run && Number(part) === Number(run[run.length - 1]) + 1) run.push(part);
+    else runs.push([part]);
+  }
+  return runs.map((run) => (run.length > 2 ? `${run[0]}-${run[run.length - 1]}` : run)).join(",");
+}
+
 /**
- * The expression to describe in words: as typed where cronstrue reads it
- * correctly. Throws for every schedule that parseRefreshCron refuses.
+ * The expression to describe in words, written from the values the server runs
+ * and never from the text as typed, which cronstrue reads differently in places.
+ * Throws for every schedule that parseRefreshCron refuses.
  */
 export function describableCron(cron: string): string {
   parseRefreshCron(cron);
-  const fields = splitFields(cron);
-  const expanded = expandFields(fields);
+  const expanded = expandFields(splitFields(cron));
   // A schedule runs on the days of either day field, so one full field means daily.
   if (expanded[DAY_OF_WEEK] === EVERY_WEEKDAY || expanded[DAY_OF_MONTH].startsWith(DAYS_1_TO_30)) {
     expanded[DAY_OF_MONTH] = expanded[DAY_OF_WEEK] = "*";
   }
-  const described = expanded.map((values, i) =>
-    values.includes(",") && DESCRIBED_AS_TYPED.test(fields[i]) && !HAS_WHOLE_CYCLE.test(fields[i])
-      ? fields[i]
-      : values
-  );
-  return joinFields(described);
+  return joinFields(expanded.map(shorten));
 }
 
 /** Parse a refresh schedule in UTC, throwing on invalid expressions. */

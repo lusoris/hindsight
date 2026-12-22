@@ -158,10 +158,17 @@ describe("nextCronRun", () => {
     ["0 3 5 * 0-6", "At 03:00 AM"],
     [
       "0 3 1,2,3,29,30,31 * MON",
-      "At 03:00 AM, on day 1, 2, 3, 29, 30, and 31 of the month, and on Monday",
+      "At 03:00 AM, on day 1 through 3 and 29 through 31 of the month, and on Monday",
     ],
     ["0 3 * * SUN-0/3", "At 03:00 AM, only on Sunday, Wednesday, and Saturday"],
     ["0 3 * * SUN-sun/3", "At 03:00 AM, only on Sunday, Wednesday, and Saturday"],
+    ["0 3 * * */0002 30", "At 03:00:30 AM, only on Sunday, Tuesday, Thursday, and Saturday"],
+    ["0 3 * * 0-7/2", "At 03:00 AM, only on Sunday, Tuesday, Thursday, and Saturday"],
+    ["0 3,3,4 * * *", "At 03:00 AM and 04:00 AM"],
+    ["*/15 * * * *", "Every 15 minutes"],
+    ["0 9-17 * * 1-5", "Every hour, between 09:00 AM and 05:00 PM, Monday through Friday"],
+    ["0-30/10 3 * * *", "At 0, 10, 20, and 30 minutes past the hour, at 03:00 AM"],
+    ["0 3 * 1,7 *", "At 03:00 AM, only in January and July"],
     ["0 3 * * 1#02", "At 03:00 AM, on the second Monday of the month"],
   ])("describes %j the way the server runs it", (expr, description) => {
     expect(cronstrue.toString(describableCron(expr))).toBe(description);
