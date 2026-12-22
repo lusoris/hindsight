@@ -175,6 +175,7 @@ describe("nextCronRun", () => {
     ["0 3 1-30,L * MON", "At 03:00 AM"],
     ["0 3 1,l * *", "At 03:00 AM, on day 1 and the last day of the month"],
     ["0 3 l * *", "At 03:00 AM, on the last day of the month"],
+    ["0 3 30,31,1-29 * MON", "At 03:00 AM"],
     ["0 3 5 * 0-6", "At 03:00 AM"],
     [
       "0 3 1,2,3,29,30,31 * MON",
@@ -191,6 +192,8 @@ describe("nextCronRun", () => {
     ["0,25,50 * * * *", "At 0, 25, and 50 minutes past the hour"],
     ["0 */9 * * *", "At 12:00 AM, 09:00 AM and 06:00 PM"],
     ["0 3 * */5 *", "At 03:00 AM, only in January, June, and November"],
+    // Steps of two, but not from January on.
+    ["0 3 * 2/2 *", "At 03:00 AM, only in February, April, June, August, October, and December"],
     ["0 */6 * * *", "On the hour, every 6 hours"],
     ["0 3 */10 * *", "At 03:00 AM, on day 1, 11, 21, and 31 of the month"],
     ["0 3 * 1,7 *", "At 03:00 AM, only in January and July"],
