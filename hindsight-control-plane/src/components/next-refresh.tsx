@@ -59,6 +59,7 @@ export function NextRefresh({
       year: "numeric",
       hour: "2-digit",
       minute: "2-digit",
+      second: next.getUTCSeconds() ? "2-digit" : undefined,
       hour12: false,
     });
     return (
