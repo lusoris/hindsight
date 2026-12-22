@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
@@ -6,10 +6,20 @@ import { expect, it, vi } from "vitest";
 
 const vitestDir = dirname(createRequire(import.meta.url).resolve("vitest/package.json"));
 
+/** Count unreaped zombies as exited even when the container's PID 1 leaves them behind. */
+function workerExited(pid: number): boolean {
+  const ps = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
+  if (ps.error) throw ps.error;
+  expect(ps.stderr.trim()).toBe("");
+  expect([0, 1]).toContain(ps.status); // No matching PID can give exit status 1.
+  const state = ps.stdout.trim();
+  return state === "" || state.startsWith("Z");
+}
+
 it.skipIf(process.platform === "win32")(
   "kills a synchronously blocked fork when its Vitest parent dies",
   async () => {
-    // Keep the endless loop outside normal test discovery, even if this run is interrupted.
+    // Keep the planted test outside normal discovery if this run is interrupted.
     const dir = mkdtempSync(join(process.cwd(), ".vitest-orphan-"));
     const ready = join(dir, "ready");
     let group: number | undefined;
@@ -21,7 +31,9 @@ it.skipIf(process.platform === "win32")(
          import { it } from "vitest";
          it("blocks", () => {
            writeFileSync(${JSON.stringify(ready)}, JSON.stringify([process.pid, process.ppid]));
-           while (true) {}
+           // Outlast the 5 s assertion but stop even if the outer run is interrupted.
+           const deadline = Date.now() + 15_000;
+           while (Date.now() < deadline) {}
          });`
       );
 
@@ -36,13 +48,9 @@ it.skipIf(process.platform === "win32")(
         { timeout: 10_000 }
       );
       expect(parent).toBe(runner.pid);
-      expect(process.kill(worker, 0)).toBe(true);
+      expect(workerExited(worker)).toBe(false);
       expect(runner.kill("SIGKILL")).toBe(true);
-      await vi.waitFor(
-        () =>
-          expect(() => process.kill(worker, 0)).toThrow(expect.objectContaining({ code: "ESRCH" })),
-        { timeout: 5_000 }
-      );
+      await vi.waitFor(() => expect(workerExited(worker)).toBe(true), { timeout: 5_000 });
     } finally {
       // The private process group also covers a worker that never wrote its PID.
       try {

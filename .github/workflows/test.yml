@@ -83,6 +83,7 @@ jobs:
       integrations-haystack: ${{ steps.filter.outputs.integrations-haystack }}
       integrations-roo-code: ${{ steps.filter.outputs.integrations-roo-code }}
       dev: ${{ steps.filter.outputs.dev }}
+      vitest-setup: ${{ steps.filter.outputs.vitest-setup }}
       ci: ${{ steps.filter.outputs.ci }}
       # Secrets are available for internal PRs and workflow_dispatch.
       # Fork PRs via pull_request event do NOT have access to secrets.
@@ -325,10 +326,6 @@ jobs:
             - '.codacy.yml'
             - 'hindsight-dev/**'
             - 'scripts/dev/**'
-            # test_vitest_setup.py discovers consumers from manifests and checks their setup files.
-            - '**/package.json'
-            - '**/vitest.config.*'
-            - 'scripts/vitest/**'
             - 'scripts/check-scanner-suppressions.*'
             # test_check_osv_config.py tests the OSV trigger check.
             - 'scripts/check-osv-config.py'
@@ -342,6 +339,11 @@ jobs:
             - added|deleted|renamed|copied: '**/pyproject.toml'
             # test-dev holds the lint.sh pin tests (hindsight-dev/tests/test_lint_hook_pins.py)
             - 'scripts/hooks/lint.sh'
+          vitest-setup:
+            # test_vitest_setup.py discovers consumers from manifests and checks their setup files.
+            - '**/package.json'
+            - '**/vitest*.config.*'
+            - 'scripts/vitest/**'
           ci:
             - '.github/**'
 
@@ -5663,6 +5665,7 @@ jobs:
       (github.event_name == 'workflow_dispatch' ||
       needs.detect-changes.outputs.core == 'true' ||
       needs.detect-changes.outputs.dev == 'true' ||
+      needs.detect-changes.outputs.vitest-setup == 'true' ||
       needs.detect-changes.outputs.ci == 'true')
     runs-on: ubuntu-26.04
     timeout-minutes: 30

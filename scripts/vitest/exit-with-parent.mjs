@@ -8,12 +8,11 @@ if (!isMainThread && workerData?.vitestParentPid) {
   }, 1000);
 } else if (isMainThread && process.send && process.platform !== "win32") {
   // With isolation off, Vitest re-evaluates setup files for each file in the same fork.
-  const started = Symbol.for("hindsight.vitest.exit-with-parent");
-  if (!process[started]) {
+  if (!process.hindsightVitestWatchdogStarted) {
     const watcher = new Worker(new URL(import.meta.url), {
       workerData: { vitestParentPid: process.ppid },
     });
     watcher.unref();
-    process[started] = true;
+    process.hindsightVitestWatchdogStarted = true;
   }
 }
