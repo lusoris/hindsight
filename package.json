@@ -5,6 +5,7 @@
     "hindsight-clients/typescript",
     "hindsight-control-plane",
     "hindsight-docs",
+    "hindsight-docs/compat/domutils",
     "hindsight-all-npm"
   ],
   "scripts": {
@@ -61,7 +62,7 @@
     "esbuild": ">=0.28.1 <0.29.0",
     "body-parser": ">=1.20.9 <2.0.0",
     "browserslist": ">=4.28.7 <5.0.0",
-    "postcss-selector-parser": ">=7.1.6 <8.0.0",
+    "postcss-selector-parser": ">=7.1.8 <8.0.0",
     "colord": ">=2.9.4 <3.0.0",
     "joi": ">=17.13.9 <18.0.0",
     "tinypool": ">=2.1.2 <3.0.0",
@@ -69,6 +70,7 @@
     "webpack-dev-middleware": ">=7.4.6 <8.0.0",
     "cross-spawn": ">=7.1.1 <8.0.0",
     "css-what": ">=8.1.0 <9.0.0",
+    "es-toolkit": ">=1.53.1 <2.0.0",
     "@hey-api/shared": {
       "semver": ">=7.8.6 <8.0.0"
     },
@@ -82,7 +84,20 @@
     "cheerio": {
       "parse5": ">=8.1.1 <9.0.0",
       "parse5-htmlparser2-tree-adapter": ">=8.0.2 <9.0.0",
-      "parse5-parser-stream": ">=8.1.1 <9.0.0"
+      "parse5-parser-stream": ">=8.1.1 <9.0.0",
+      "domutils": ">=4.1.0 <5.0.0"
+    },
+    "cheerio-select": {
+      "domutils": ">=4.1.0 <5.0.0"
+    },
+    "css-select": {
+      "domutils": ">=4.1.0 <5.0.0"
+    },
+    "htmlparser2": {
+      "domutils": ">=4.1.0 <5.0.0"
+    },
+    "renderkid": {
+      "domutils": ">=4.1.0 <5.0.0"
     }
   }
 }
