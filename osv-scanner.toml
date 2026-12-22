@@ -4,9 +4,10 @@
 # osv-scanner applies a config file only to lockfiles in its own directory, and
 # the gate passes no --config, so each lockfile directory with an exception keeps
 # its own osv-scanner.toml and no entry here hides an advisory in another
-# lockfile. When adding an exception, name its category, entry date and the
-# trigger that ends it. Category D allows 120 days for rectification.
-# After ignoreUntil, renew an exception only after checking its trigger again.
+# lockfile. Each entry names its category (A = the interval stated in the entry,
+# D = 120-day rectification interval) and the trigger that ends it. An entry
+# past ignoreUntil excuses nothing; renew it only with a fresh check of the
+# trigger.
 
 [[IgnoredVulns]]
 # pillow: ImageMath integer division by -1 crashes the process; uv.lock.
