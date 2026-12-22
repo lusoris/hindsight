@@ -1,0 +1,13 @@
+# Dated exceptions for open advisories in the lockfile in this directory.
+# Schema: https://google.github.io/osv-scanner/configuration/ ([[IgnoredVulns]]).
+# osv-scanner applies this file only to lockfiles in this directory (no
+# --config in the gate), so an entry here cannot hide the same advisory in
+# another lockfile. Each entry names its category (A = the interval stated in
+# the entry) and the trigger that ends it; an entry past ignoreUntil excuses
+# nothing.
+
+[[IgnoredVulns]]
+# pillow: ImageMath integer division by -1 crashes the process; hindsight-integrations/autogen/uv.lock.
+id = "GHSA-rr9w-vmjp-9cg9"
+ignoreUntil = 2027-01-16
+reason = "category A, entered 2026-12-22, stated interval 25 days: no patched pillow release exists (13.0.0 of 2026-10-16 is the latest and is affected); the fix is merged upstream since 2026-11-27 and the 13.1.0 milestone is due 2027-01-02. Only a caller of PIL.ImageMath is affected: no code in this repository uses it, and in the packages installed from this lockfile only pillow's own ImageMath.py does (searched 2026-12-22). Evidence: hindsight-integrations/autogen/uv.lock pillow 13.0.0; hindsight-integrations/autogen/hindsight_autogen checked with git grep -n ImageMath on 2026-12-22: no match. Trigger: pillow 13.1.0, or any earlier release that contains the fix."

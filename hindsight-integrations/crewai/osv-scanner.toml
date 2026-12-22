@@ -2,9 +2,9 @@
 # Schema: https://google.github.io/osv-scanner/configuration/ ([[IgnoredVulns]]).
 # osv-scanner applies this file only to lockfiles in this directory (no
 # --config in the gate), so an entry here cannot hide the same advisory in
-# another lockfile. Each entry names its category (D = 120-day rectification
-# interval) and the trigger that ends it; an entry past ignoreUntil excuses
-# nothing.
+# another lockfile. Each entry names its category (A = the interval stated in
+# the entry, D = 120-day rectification interval) and the trigger that ends it;
+# an entry past ignoreUntil excuses nothing.
 
 [[IgnoredVulns]]
 # chromadb: arbitrary tenant collection access in multi-tenant mode; hindsight-integrations/crewai/uv.lock.
@@ -47,3 +47,9 @@ reason = "category C, entered 2026-12-14, renewed 2026-12-21 (10-day interval, s
 id = "GHSA-xx49-6mph-j9xm"
 ignoreUntil = 2026-12-31
 reason = "category C, entered 2026-12-14, renewed 2026-12-21 (10-day interval, so the expiry forces a re-check for a fixed orjson): unfixed upstream, orjson 3.13.0 (latest on PyPI on 2026-12-21, released 2026-10-07) is affected and no fixed release exists (OSV query for orjson 3.13.0 on 2026-12-21 still returns PYSEC-2026-4403 to 4406, none with a fixed version); the integration code calls no orjson function (grep); orjson arrives only through crewai -> chromadb, and chromadb 1.1.1 encodes with it only in its HTTP clients (api/fastapi.py, api/async_fastapi.py) and its server; crewai 1.6.1 opens only the local PersistentClient (rag/chromadb/factory.py). A user who points chromadb at a server is exposed until orjson is fixed. Evidence: hindsight-integrations/crewai/uv.lock crewai 1.6.1 -> chromadb 1.1.1 -> orjson 3.11.9; hindsight-integrations/crewai/hindsight_crewai checked with grep -rn orjson on 2026-12-21: no match. Trigger: an orjson release that fixes it, then lock it and drop this entry."
+
+[[IgnoredVulns]]
+# pillow: ImageMath integer division by -1 crashes the process; hindsight-integrations/crewai/uv.lock.
+id = "GHSA-rr9w-vmjp-9cg9"
+ignoreUntil = 2027-01-16
+reason = "category A, entered 2026-12-22, stated interval 25 days: no patched pillow release exists (13.0.0 of 2026-10-16 is the latest and is affected); the fix is merged upstream since 2026-11-27 and the 13.1.0 milestone is due 2027-01-02. Only a caller of PIL.ImageMath is affected: no code in this repository uses it, and in the packages installed from this lockfile only pillow's own ImageMath.py does (searched 2026-12-22). Evidence: hindsight-integrations/crewai/uv.lock pillow 13.0.0; hindsight-integrations/crewai/hindsight_crewai checked with git grep -n ImageMath on 2026-12-22: no match. Trigger: pillow 13.1.0, or any earlier release that contains the fix."
