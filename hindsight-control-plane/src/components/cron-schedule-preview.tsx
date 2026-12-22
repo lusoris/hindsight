@@ -37,6 +37,7 @@ export function CronSchedulePreview({
     );
   }
 
+  const second = nextRuns.some((d) => d.getUTCSeconds()) ? "2-digit" : undefined;
   const fmtUtc = (d: Date) =>
     d.toLocaleString("en-GB", {
       timeZone: "UTC",
@@ -44,6 +45,7 @@ export function CronSchedulePreview({
       month: "short",
       hour: "2-digit",
       minute: "2-digit",
+      second,
       hour12: false,
     });
   const fmtLocal = (d: Date) =>
@@ -52,6 +54,7 @@ export function CronSchedulePreview({
       month: "short",
       hour: "2-digit",
       minute: "2-digit",
+      second,
       hour12: false,
     });
 

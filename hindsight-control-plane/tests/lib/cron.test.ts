@@ -31,6 +31,10 @@ describe("nextCronRun", () => {
     ["0 0 12 * * 1", "2026-03-12T00:00:01.000Z"],
     ["0 3 * * * 30,30", "2026-02-24T03:00:30.000Z"],
     ["0 3 * * 1/7 0", "2026-03-02T03:00:00.000Z"],
+    ["0 3 * * 1#02", "2026-03-09T03:00:00.000Z"],
+    // Every day of the month or a Monday: daily.
+    ["0 3 */1 * MON", "2026-02-24T03:00:00.000Z"],
+    ["0 3 2-31,L 3 1", "2026-03-02T03:00:00.000Z"],
     ["0 3 * * 7#2", "2026-03-08T03:00:00.000Z"],
     ["0 0 ? * 1", "2026-03-02T00:00:00.000Z"],
     ["0 0 1 MAR *", "2026-03-01T00:00:00.000Z"],
@@ -114,6 +118,7 @@ describe("nextCronRun", () => {
     "0 3 * * * ?",
     // With a second, the server does not take 7 for Sunday.
     "0 3 * * 7 0",
+    "0 3 * * H#2",
     "0 3 * * 1,5-7 0",
     // The server accepts a year, cron-parser does not.
     "0 3 * * * 0 2027",
@@ -146,6 +151,16 @@ describe("nextCronRun", () => {
     ["0 3 * * 1/2", "At 03:00 AM, only on Monday, Wednesday, and Friday"],
     ["@Midnight", "At 12:00 AM"],
     ["0 3 * * * 30", "At 03:00:30 AM"],
+    ["0 3 */1 * MON", "At 03:00 AM"],
+    ["0 3 1-30,L * MON", "At 03:00 AM"],
+    ["0 3 5 * 0-6", "At 03:00 AM"],
+    [
+      "0 3 1,2,3,29,30,31 * MON",
+      "At 03:00 AM, on day 1, 2, 3, 29, 30, and 31 of the month, and on Monday",
+    ],
+    ["0 3 * * SUN-0/3", "At 03:00 AM, only on Sunday, Wednesday, and Saturday"],
+    ["0 3 * * SUN-sun/3", "At 03:00 AM, only on Sunday, Wednesday, and Saturday"],
+    ["0 3 * * 1#02", "At 03:00 AM, on the second Monday of the month"],
   ])("describes %j the way the server runs it", (expr, description) => {
     expect(cronstrue.toString(describableCron(expr))).toBe(description);
   });
