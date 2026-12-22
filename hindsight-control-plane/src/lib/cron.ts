@@ -63,10 +63,10 @@ function addValues(part: string, index: number, values: Set<number>): void {
   }
 }
 
-/** Split an expression into its five or six fields, minute first. */
+/** Split into five or six fields, minute first, in upper case: cronstrue does not read `l`. */
 function splitFields(cron: string): string[] {
   const expr = cron.trim();
-  const fields = (ALIASES.get(expr.toLowerCase()) ?? expr).split(/\s+/);
+  const fields = (ALIASES.get(expr.toLowerCase()) ?? expr).toUpperCase().split(/\s+/);
   // croniter also takes a year as a seventh field. cron-parser has none.
   return fields.length === 5 || fields.length === 6 ? fields : invalid();
 }
@@ -93,7 +93,7 @@ function expandFields(fields: string[]): string[] {
       return nth ? `${toNumber(nth[1], index) % 7}#${nth[2]}` : invalid();
     }
     const parts = field.split(",");
-    const isLast = (part: string) => index === DAY_OF_MONTH && /^L$/i.test(part);
+    const isLast = (part: string) => index === DAY_OF_MONTH && part === "L";
     const values = new Set<number>();
     for (const part of parts) {
       if (!isLast(part)) addValues(part, index, values);
@@ -116,12 +116,11 @@ function expandFields(fields: string[]): string[] {
 // The forms with several values that cronstrue describes the way the server runs
 // them: `*/5`, `1-9/2`, and lists of values and ranges. A range has two numbers or
 // two names, so that HAS_WHOLE_CYCLE finds the ones that start at their end.
-const RANGE = "(?:(?:0|[1-9]\\d?)-(?:0|[1-9]\\d?)|[a-z]+-[a-z]+)";
+const RANGE = "(?:(?:0|[1-9]\\d?)-(?:0|[1-9]\\d?)|[A-Z]+-[A-Z]+)";
 const DESCRIBED_AS_TYPED = new RegExp(
-  `^(?:(?:\\*|${RANGE})/\\d+|(?:${RANGE}|\\w+)(?:,(?:${RANGE}|\\w+))*)$`,
-  "i"
+  `^(?:(?:\\*|${RANGE})/\\d+|(?:${RANGE}|\\w+)(?:,(?:${RANGE}|\\w+))*)$`
 );
-const HAS_WHOLE_CYCLE = /(?:^|,)(\w+)-\1(?!\w)/i;
+const HAS_WHOLE_CYCLE = /(?:^|,)(\w+)-\1(?!\w)/;
 const EVERY_WEEKDAY = "0,1,2,3,4,5,6";
 const DAYS_1_TO_30 = Array.from({ length: 30 }, (_, i) => `${i + 1},`).join("");
 

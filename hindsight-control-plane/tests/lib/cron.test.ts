@@ -153,6 +153,8 @@ describe("nextCronRun", () => {
     ["0 3 * * * 30", "At 03:00:30 AM"],
     ["0 3 */1 * MON", "At 03:00 AM"],
     ["0 3 1-30,L * MON", "At 03:00 AM"],
+    ["0 3 1,l * *", "At 03:00 AM, on day 1 and the last day of the month"],
+    ["0 3 l * *", "At 03:00 AM, on the last day of the month"],
     ["0 3 5 * 0-6", "At 03:00 AM"],
     [
       "0 3 1,2,3,29,30,31 * MON",
