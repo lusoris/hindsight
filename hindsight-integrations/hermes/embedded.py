@@ -228,6 +228,14 @@ def _installed_api_binary_exists() -> bool:
     return any(shutil.which("hindsight-api", path=path) for path in candidates if path)
 
 
+def _pg0_instance(url: str) -> str | None:
+    """The instance a ``pg0://[user[:password]@]instance[:port][?settings]`` URL names, else None. The URL may carry
+    a port, credentials or settings for the profile's own instance, which a pin would drop."""
+    if not url.startswith("pg0://"):
+        return None
+    return url.removeprefix("pg0://").rsplit("@", 1)[-1].partition("?")[0].partition(":")[0]
+
+
 def _database_pin(manager: Any, profile: str) -> str | None:
     """The profile's own pg0 URL when an inherited database URL would move *profile* off it, else None.
 
@@ -242,7 +250,10 @@ def _database_pin(manager: Any, profile: str) -> str | None:
     if not url:
         return None
     own = manager.get_database_url(profile)
-    if url == own or not (Path.home() / ".pg0" / "instances" / own.removeprefix("pg0://")).is_dir():
+    if (
+        _pg0_instance(url) == _pg0_instance(own)
+        or not (Path.home() / ".pg0" / "instances" / own.removeprefix("pg0://")).is_dir()
+    ):
         return None
     return own
 
@@ -261,7 +272,10 @@ def _pin_profile_database(manager: Any, config: dict[str, str], profile: str) ->
     gets no pin; the warning says how to make it permanent."""
     own = _database_pin(manager, profile)
     if own is None:
-        return config
+        # Hand a choice saved in the profile env over too: hindsight-embed reads the file as plain UTF-8, so a
+        # BOM hides the first key from it, and the daemon would then follow an inherited URL.
+        chosen = _load_simple_env(_embedded_profile_env_path({"profile": profile})).get(_EMBED_DATABASE_URL)
+        return {**config, _EMBED_DATABASE_URL: chosen} if chosen else config
     if profile not in _PINNED_PROFILES:
         _PINNED_PROFILES.add(profile)
         # Never log the URL itself: it can hold a password.
@@ -296,15 +310,9 @@ def _start_daemon(config: dict[str, str], profile: str) -> str:
     from hindsight_embed import get_embed_manager
 
     manager = get_embed_manager()
-    try:
-        config = _pin_profile_database(manager, config, profile)
-    except OSError:
-        # The profile env cannot be read (say, mode 000), so whether to pin is unknown. A daemon that answers is
-        # reused, as it was before the pin existed; one is never launched unpinned, so with none running the
-        # error stands.
-        if manager.is_running(profile):
-            return manager.get_url(profile)
-        raise
+    # An unreadable profile env (say, mode 000) raises here: whether to pin is unknown then, and the manager's own
+    # is_running reads the same file, so a running daemon could not be found either.
+    config = _pin_profile_database(manager, config, profile)
     if _embed_scrubs_parent_env():
         started = manager.ensure_running(config, profile)
     else:
@@ -343,10 +351,12 @@ def _load_simple_env(path, *, unquote: bool = True) -> dict[str, str]:
     dropped, the last assignment of a key kept. utf-8-sig: also used on the Hermes .env during post_setup,
     where a Notepad BOM would stick to the first key. ``unquote=False`` keeps each value as written, quotes
     included, for a rewrite that must hand the daemon the same text it would have read."""
-    if not path.exists():
+    try:
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+    except FileNotFoundError:  # not exists(): that also calls a file in an inaccessible folder missing
         return {}
     env: dict[str, str] = {}
-    for raw in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+    for raw in text.splitlines():
         line = raw.strip()
         if line.startswith("export "):
             line = line[len("export ") :]

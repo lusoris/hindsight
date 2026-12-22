@@ -438,9 +438,11 @@ def test_the_warning_is_logged_once_per_profile(monkeypatch, hermes_env, caplog)
     _profile_with_database(hermes_env, "")
     manager = SimpleNamespace(get_database_url=_own_database)
     monkeypatch.setattr(embedded, "_PINNED_PROFILES", set())
-    for _ in range(3):
-        embedded._pin_profile_database(manager, {}, "my.team")
-    assert caplog.text.count("own database") == 1
+    (hermes_env / ".pg0" / "instances" / "hindsight-embed-other").mkdir()
+    for profile in ("my.team", "other") * 3:
+        embedded._pin_profile_database(manager, {}, profile)
+    warned = [record.args[1] for record in caplog.records if "own database" in record.getMessage()]
+    assert warned == ["my.team", "other"]
 
 
 @pytest.mark.parametrize(
@@ -451,6 +453,8 @@ def test_the_warning_is_logged_once_per_profile(monkeypatch, hermes_env, caplog)
         (f"HINDSIGHT_EMBED_API_DATABASE_URL={_OTHER_URL}\n", {"HINDSIGHT_API_DATABASE_URL": _OTHER_URL}, True),
         ("", {"HINDSIGHT_EMBED_API_DATABASE_URL": _OTHER_URL, "HINDSIGHT_API_DATABASE_URL": _OTHER_URL}, True),
         ("HINDSIGHT_API_DATABASE_URL=pg0://hindsight-embed-my-team\n", {}, True),  # already its own
+        # Its own, with a port, credentials and settings a pin would drop.
+        ("", {"HINDSIGHT_API_DATABASE_URL": "pg0://u:p@w@hindsight-embed-my-team:5544?max_connections=300"}, True),
         # Chosen with the forms the daemon parser accepts.
         (f"export HINDSIGHT_EMBED_API_DATABASE_URL={_OTHER_URL}\n", {"HINDSIGHT_API_DATABASE_URL": _OTHER_URL}, True),
         (f'HINDSIGHT_EMBED_API_DATABASE_URL="{_OTHER_URL}"\n', {"HINDSIGHT_API_DATABASE_URL": _OTHER_URL}, True),
@@ -460,8 +464,30 @@ def test_a_chosen_database_is_left_alone(monkeypatch, hermes_env, text, process,
     for key, value in process.items():
         monkeypatch.setenv(key, value)
     path = _profile_with_database(hermes_env, text, has_database=has_database)
-    assert _start(monkeypatch) == {"HINDSIGHT_API_LLM_MODEL": "gpt"}
+    chosen = {"HINDSIGHT_EMBED_API_DATABASE_URL": _OTHER_URL} if "HINDSIGHT_EMBED_API_DATABASE_URL" in text else {}
+    assert _start(monkeypatch) == {"HINDSIGHT_API_LLM_MODEL": "gpt", **chosen}
     assert path.read_text(encoding="utf-8") == text
+
+
+def test_a_choice_behind_a_byte_order_mark_reaches_the_daemon(monkeypatch, hermes_env):
+    """hindsight-embed misreads the first key of a file with a BOM, so the choice has to travel in the config."""
+    chosen = "postgresql://u@db/chosen"
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", _OTHER_URL)
+    _profile_with_database(hermes_env, f"\ufeffHINDSIGHT_EMBED_API_DATABASE_URL={chosen}\n")
+    assert _start(monkeypatch)["HINDSIGHT_EMBED_API_DATABASE_URL"] == chosen
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a folder of any mode")
+def test_an_inaccessible_profile_folder_is_not_a_missing_file(monkeypatch, hermes_env):
+    """A choice saved there cannot be seen, so nothing may start on another database."""
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", _OTHER_URL)
+    path = _profile_with_database(hermes_env, f"HINDSIGHT_EMBED_API_DATABASE_URL={_OTHER_URL}\n")
+    path.parent.chmod(0)
+    try:
+        with pytest.raises(PermissionError):
+            _start(monkeypatch)
+    finally:
+        path.parent.chmod(0o700)
 
 
 def test_a_daemon_that_answers_and_then_exits_is_replaced_on_the_profile_database(monkeypatch, hermes_env):
@@ -585,12 +611,9 @@ def test_a_rewrite_keeps_a_saved_key_it_fell_back_to_as_written(hermes_env):
     assert embedded._profile_env_drifted(config) is False
 
 
-@pytest.mark.parametrize("running", [True, False])
-def test_an_unreadable_profile_env_reuses_a_running_daemon_and_never_launches_unpinned(
-    monkeypatch, hermes_env, tmp_path, running
-):
-    """Whether to pin is unknown when the profile env cannot be read. A daemon that answers is reused as before
-    the pin existed; with none running the error stands, so nothing starts on the inherited database."""
+def test_an_unreadable_profile_env_never_launches_unpinned(monkeypatch, hermes_env, tmp_path):
+    """Whether to pin is unknown when the profile env cannot be read, so the error stands and nothing starts on the
+    inherited database."""
     _profile_with_database(tmp_path, f"{embedded._API_DATABASE_URL}={_OTHER_URL}\n")
     real_read_text = Path.read_text
 
@@ -604,11 +627,8 @@ def test_an_unreadable_profile_env_reuses_a_running_daemon_and_never_launches_un
     def must_not_launch(config, profile):
         raise AssertionError("a daemon was launched without knowing the pin")
 
-    if running:
-        assert _start(monkeypatch, running=True, ensure_running=must_not_launch) is None
-    else:
-        with pytest.raises(PermissionError):
-            _start(monkeypatch, running=False, ensure_running=must_not_launch)
+    with pytest.raises(PermissionError):
+        _start(monkeypatch, running=False, ensure_running=must_not_launch)
 
 
 def test_a_rewrite_compares_and_keeps_values_from_one_read(monkeypatch, hermes_env):
