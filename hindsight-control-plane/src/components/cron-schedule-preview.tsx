@@ -2,7 +2,7 @@
 
 import { useTranslations } from "next-intl";
 import cronstrue from "cronstrue";
-import { parseRefreshCron } from "@/lib/cron";
+import { describableCron, parseRefreshCron } from "@/lib/cron";
 import { formatRelativeTime } from "@/lib/relative-time";
 
 /**
@@ -26,7 +26,7 @@ export function CronSchedulePreview({
   let human = "";
   const nextRuns: Date[] = [];
   try {
-    human = cronstrue.toString(expr, { throwExceptionOnParseError: true });
+    human = cronstrue.toString(describableCron(expr), { throwExceptionOnParseError: true });
     const it = parseRefreshCron(expr);
     for (let i = 0; i < 3; i++) nextRuns.push(it.next().toDate());
   } catch {

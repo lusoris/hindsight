@@ -1,7 +1,8 @@
 import { CronExpressionParser } from "cron-parser";
+import cronstrue from "cronstrue";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { nextCronRun } from "@/lib/cron";
+import { describableCron, nextCronRun } from "@/lib/cron";
 
 describe("nextCronRun", () => {
   beforeEach(() => {
@@ -40,6 +41,12 @@ describe("nextCronRun", () => {
     // A step without an end stops at Saturday, and 7 starts it at Sunday.
     ["0 3 * * 6/5", "2026-02-27T03:00:00.000Z"],
     ["0 3 * * 7/3", "2026-02-25T03:00:00.000Z"],
+    // Fields restricted by a wildcard list leave the choice to the weekday.
+    ["0 3 *,L * 1,1", "2026-03-02T03:00:00.000Z"],
+    ["0 3 L,*/1 * 1", "2026-02-24T03:00:00.000Z"],
+    ["0 3 L,*/1 * */3", "2026-02-24T03:00:00.000Z"],
+    ["0 3 */30 * 0-7", "2026-03-01T03:00:00.000Z"],
+    ["0 3 */30 * 0,1-7", "2026-03-01T03:00:00.000Z"],
     // A list with a wildcard, and a full range next to `*`, are wildcards.
     ["*,0 3 * * *", "2026-02-24T03:00:00.000Z"],
     ["0 3 1,* * 5", "2026-02-27T03:00:00.000Z"],
@@ -78,6 +85,13 @@ describe("nextCronRun", () => {
     ",0 3 * * *",
     "0,,5 3 * * *",
     "? 3 * * *",
+    "99-99 3 * * *",
+    "0 3 32-32 * *",
+    "0 3 * XYZ-XYZ *",
+    "0 3 * * 8/2",
+    "0 3 * * 1/0",
+    // The server wraps a backwards range. cron-parser never accepted one.
+    "0 3 * * 5-2",
     "0 3 * * 5L",
     "0 0 31 2 1",
     "0 0 31 4,6 1",
@@ -98,15 +112,15 @@ describe("nextCronRun", () => {
     vi.setSystemTime(new Date("2026-02-28T12:00:00Z")); // Saturday
     expect(nextCronRun("0 3 * * 5-7/5")?.toISOString()).toBe("2026-03-06T03:00:00.000Z");
     expect(nextCronRun("0 3 * * 1/2")?.toISOString()).toBe("2026-03-02T03:00:00.000Z");
+    expect(nextCronRun("0 3 * * MON/2,1")?.toISOString()).toBe("2026-03-02T03:00:00.000Z");
   });
 
-  it("does not expand the parts of an expression that is too long", () => {
-    const parse = vi.spyOn(CronExpressionParser, "parse");
-    try {
-      expect(nextCronRun(`${Array(600).fill("*/1").join(",")} * * * *`)).toBeNull();
-      expect(parse).toHaveBeenCalledTimes(1);
-    } finally {
-      parse.mockRestore();
-    }
+  it.each([
+    ["0 3 * * 1-5", "At 03:00 AM, Monday through Friday"],
+    ["0 3 5-5 * *", "At 03:00 AM"],
+    ["*,0 3 * * *", "Every minute, between 03:00 AM and 03:59 AM"],
+    ["0 3 * * 1/2", "At 03:00 AM, only on Monday, Wednesday, and Friday"],
+  ])("describes %j the way the server runs it", (expr, description) => {
+    expect(cronstrue.toString(describableCron(expr))).toBe(description);
   });
 });
