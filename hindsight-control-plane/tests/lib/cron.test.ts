@@ -1,16 +1,50 @@
 import { CronExpressionParser } from "cron-parser";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { nextCronRun } from "@/lib/cron";
 
 describe("nextCronRun", () => {
-  it("returns the next run in UTC", () => {
-    const next = nextCronRun("0 3 * * *");
-    expect(next?.getUTCHours()).toBe(3);
-    expect(next?.getUTCMinutes()).toBe(0);
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-02-23T12:00:00Z"));
   });
 
-  it.each([null, undefined, "", "  ", "not a cron"])("returns null for %j", (expr) => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("returns the next run in UTC", () => {
+    expect(nextCronRun("0 3 * * *")?.toISOString()).toBe("2026-02-24T03:00:00.000Z");
+  });
+
+  it.each([
+    ["0 3 * * THU", "2026-02-26T03:00:00.000Z"],
+    ["@daily", "2026-02-24T00:00:00.000Z"],
+    ["@hourly", "2026-02-23T13:00:00.000Z"],
+    ["0 0 ? * 1", "2026-03-02T00:00:00.000Z"],
+    ["0 0 1 MAR *", "2026-03-01T00:00:00.000Z"],
+  ])("returns the next run for %s", (expr, expected) => {
+    expect(nextCronRun(expr)?.toISOString()).toBe(expected);
+  });
+
+  it.each([
+    null,
+    undefined,
+    "",
+    "  ",
+    "not a cron",
+    "*",
+    "0",
+    "5 4",
+    "* * *",
+    "  *  * * *  ",
+    "H 0 * * *",
+    "H/5 * * * *",
+    "H(0-5) * * * *",
+    "0 H * * *",
+    "0,H * * * *",
+    "0 0 * * HL",
+  ])("returns null for %j", (expr) => {
     expect(nextCronRun(expr)).toBeNull();
   });
 

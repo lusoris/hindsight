@@ -2,7 +2,7 @@
 
 import { useTranslations } from "next-intl";
 import cronstrue from "cronstrue";
-import { CronExpressionParser } from "cron-parser";
+import { parseRefreshCron } from "@/lib/cron";
 import { formatRelativeTime } from "@/lib/relative-time";
 
 /**
@@ -27,7 +27,7 @@ export function CronSchedulePreview({
   const nextRuns: Date[] = [];
   try {
     human = cronstrue.toString(expr, { throwExceptionOnParseError: true });
-    const it = CronExpressionParser.parse(expr, { tz: "UTC" });
+    const it = parseRefreshCron(expr);
     for (let i = 0; i < 3; i++) nextRuns.push(it.next().toDate());
   } catch {
     return (
