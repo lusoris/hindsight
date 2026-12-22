@@ -530,6 +530,30 @@ def test_registration_preserves_quoted_values(
         assert not os.path.samestat(installed[-1], path.stat())
 
 
+def test_the_client_gets_the_quoted_tenant_key_after_registration(
+    monkeypatch: pytest.MonkeyPatch, registering_manager: DaemonEmbedManager
+) -> None:
+    """The daemon checks the decoded key, so the client must send the same one after every registration."""
+    import hindsight_client
+    import hindsight_hermes
+
+    _profile_env("""HINDSIGHT_API_TENANT_API_KEY='"t"'\nHINDSIGHT_API_PORT=9100\n""")
+    keys: list[str | None] = []
+
+    def record_client(base_url: str, api_key: str | None) -> None:
+        """Keep the key that would reach the daemon."""
+        keys.append(api_key)
+
+    monkeypatch.setattr(hindsight_client, "Hindsight", record_client)
+    monkeypatch.setattr(hindsight_hermes, "_check_local_runtime", lambda: embedded.LocalRuntimeStatus(available=True))
+    instance = hindsight_hermes.HindsightMemoryProvider()
+    instance._config = dict(_CFG)
+    monkeypatch.setattr(instance, "_announce_slow_first_start", lambda profile: None)
+    for _ in range(2):
+        instance._new_embedded_client()
+    assert keys == ['"t"', '"t"']
+
+
 @pytest.mark.parametrize("linked", [False, True])
 def test_registration_sees_the_first_database_choice_after_a_bom(
     monkeypatch: pytest.MonkeyPatch, hermes_env: Path, registering_manager: DaemonEmbedManager, linked: bool
