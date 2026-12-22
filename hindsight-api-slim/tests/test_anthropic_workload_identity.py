@@ -6,16 +6,17 @@ import pytest
 from aiohttp import web
 
 from hindsight_api.engine.llm_wrapper import create_llm_provider, requires_api_key
-
 from tests.aiohttp_stub import stub_server
 
 _WIF_ENV = ("ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID", "ANTHROPIC_IDENTITY_TOKEN_FILE")
 
 
 @pytest.fixture
-def no_anthropic_env(monkeypatch):
-    for name in (*_WIF_ENV, "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE"):
+def no_anthropic_env(monkeypatch, tmp_path):
+    for name in (*_WIF_ENV, "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "ANTHROPIC_CONFIG_DIR"):
         monkeypatch.delenv(name, raising=False)
+    # The SDK prefers a profile in ~/.config/anthropic to the federation variables.
+    monkeypatch.setenv("HOME", str(tmp_path))
 
 
 def test_key_still_required_without_federation(no_anthropic_env):
