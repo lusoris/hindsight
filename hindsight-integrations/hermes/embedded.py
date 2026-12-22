@@ -9,16 +9,12 @@ import json
 import logging
 import os
 import shutil
-import stat
 import subprocess
 import sys
 import sysconfig
-import tempfile
-import time
-import uuid
-from codecs import BOM_UTF8
-from collections.abc import Iterator
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +36,7 @@ _PORT_HEALTH_GRACE_ENV = "HINDSIGHT_EMBED_PORT_HEALTH_GRACE_TIMEOUT"
 # The daemon's database: hindsight-embed reads the first name before the second.
 _EMBED_DATABASE_URL = "HINDSIGHT_EMBED_API_DATABASE_URL"
 _API_DATABASE_URL = "HINDSIGHT_API_DATABASE_URL"
+_API_PORT = "HINDSIGHT_API_PORT"
 
 # Stale embedded-daemon connection markers (client recreated, operation retried once).
 _RETRIABLE_CONNECTION_MARKERS = (
@@ -242,14 +239,14 @@ def _pg0_instance(url: str) -> str | None:
     return url.removeprefix("pg0://").rsplit("@", 1)[-1].partition("?")[0].partition(":")[0]
 
 
-def _database_pin(manager: Any, profile: str) -> str | None:
+def _database_pin(manager: Any, profile: str, on_disk: dict[str, str]) -> str | None:
     """The profile's own pg0 URL when an inherited database URL would move *profile* off it, else None.
+    *on_disk* holds the settings saved in the profile env.
 
     The hindsight-embed releases this plugin allowed before (< 1) ignored ``HINDSIGHT_API_DATABASE_URL``
     and always used the profile's own pg0. Since 1.2.0 the daemon connects to that URL, so an update alone
     would hide every stored memory and send new ones to another database. A profile whose pg0 exists keeps
     it, unless ``HINDSIGHT_EMBED_API_DATABASE_URL`` was chosen in the profile env or the environment."""
-    on_disk = _load_simple_env(_embedded_profile_env_path({"profile": profile}))
     if on_disk.get(_EMBED_DATABASE_URL) or os.environ.get(_EMBED_DATABASE_URL):
         return None  # chosen on purpose
     url = on_disk.get(_API_DATABASE_URL) or os.environ.get(_API_DATABASE_URL)
@@ -267,7 +264,9 @@ def _database_pin(manager: Any, profile: str) -> str | None:
 _PINNED_PROFILES: set[str] = set()
 
 
-def _pin_profile_database(manager: Any, config: dict[str, str], profile: str) -> dict[str, str]:
+def _pin_profile_database(
+    manager: Any, config: dict[str, str], profile: str, on_disk: dict[str, str]
+) -> dict[str, str]:
     """*config* with the profile's own database added when an inherited URL would move it (see _database_pin).
 
     The pin travels in the config handed to ``ensure_running``, never in a file: hindsight-embed 1.3.1 merges
@@ -276,13 +275,9 @@ def _pin_profile_database(manager: Any, config: dict[str, str], profile: str) ->
     keys. So the pin applies exactly at the manager's own launch decision, whether a daemon was running or
     not, and the profile env stays the user's. A daemon started outside Hermes (the ``hindsight-embed`` CLI)
     gets no pin; the warning says how to make it permanent."""
-    own = _database_pin(manager, profile)
+    own = _database_pin(manager, profile, on_disk)
     if own is None:
-        # Hand a choice saved in the profile env over too, in case an editor puts a BOM back after
-        # _strip_profile_bom: it hides the first key from hindsight-embed, whose daemon would then follow an
-        # inherited URL.
-        chosen = _load_simple_env(_embedded_profile_env_path({"profile": profile})).get(_EMBED_DATABASE_URL)
-        return {**config, _EMBED_DATABASE_URL: chosen} if chosen else config
+        return config
     if profile not in _PINNED_PROFILES:
         _PINNED_PROFILES.add(profile)
         # Never log the URL itself: it can hold a password.
@@ -299,210 +294,57 @@ def _pin_profile_database(manager: Any, config: dict[str, str], profile: str) ->
     return {**config, _EMBED_DATABASE_URL: own}
 
 
-def _replace_profile_bytes(target: Path, content: bytes, mode: int = 0o600, *, expected: bytes | None) -> bool:
-    """Publish a complete file only if the snapshot still matches. None means the file was missing."""
-    with contextlib.ExitStack() as cleanup:
-        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as tmp:
-            cleanup.callback(Path(tmp.name).unlink, missing_ok=True)
-            tmp.write(content)
-            tmp.flush()
-            os.chmod(tmp.name, mode)
-            os.fsync(tmp.fileno())
-        if expected is None:
-            # A hard link publishes the staged file without replacing a newly created target.
-            try:
-                os.link(tmp.name, target)
-            except FileExistsError:
-                return False
-            return True
-        # Editors take no lock, so the window between the last check and the write cannot be closed.
-        if target.read_bytes() != expected:
-            return False
-        os.replace(tmp.name, target)
-        return True
+def _save_profile_port(profile_env: Path, port: int | str) -> None:
+    """Append the API port to *profile_env* when hindsight-embed finds none there.
+
+    An append goes through a symlink and leaves the file's mode, its other lines and an editor's save alone.
+    """
+    # Plain utf-8, as hindsight-embed reads it: a port behind a BOM is one it does not find.
+    if _API_PORT in _load_simple_env(profile_env, encoding="utf-8"):
+        return
+    fd = os.open(profile_env, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "r+b") as fh:
+        content = fh.read()
+        separator = b"\n" if content and not content.endswith(b"\n") else b""
+        fh.write(separator + f"{_API_PORT}={port}\n".encode())
 
 
-class _IncompleteProfileWrite(OSError):
-    """An in-place write failed and rollback could not verify the original contents."""
+def _take_over_registration(manager: Any, profile_env: Path) -> list[int]:
+    """Keep *manager* from rewriting an existing *profile_env*; the returned list receives the daemon's port.
 
+    hindsight-embed 1.3.1 registers the profile whenever a daemon starts or is reused, and that replaces the whole
+    file: a symlink becomes a plain file, comments go, and each value loses one layer of quotes. The file already
+    holds the user's settings, so all it can need is the port. A missing file is still written by hindsight-embed.
+    """
+    ports: list[int] = []
+    register: Callable[[str, int, dict[str, str]], None] | None = getattr(manager, "_register_profile", None)
 
-def _rollback_profile_write(target: Path, previous: bytes) -> None:
-    """Try to restore the saved bytes even if the damaged file can no longer be read."""
-    with contextlib.suppress(OSError):
-        if target.write_bytes(previous) == len(previous):
-            return
-    # Both opens can fail on a read-only file without changing a single byte.
-    with contextlib.suppress(OSError):
-        if target.read_bytes() == previous:
-            return
-    logger.error("Hindsight profile file %s may be incomplete after a failed rollback. Check the file.", target)
-    raise _IncompleteProfileWrite(target)
-
-
-def _write_link_target(target: Path, content: bytes, *, expected: bytes | None) -> bool:
-    """Preserve mode even on an in-place write. Return False if the source changed before publication."""
-    if expected is None:
-        return _replace_profile_bytes(target, content, expected=None)
-    try:
-        mode = stat.S_IMODE(target.stat().st_mode)
-    except FileNotFoundError:
-        return False
-    try:
-        return _replace_profile_bytes(target, content, mode, expected=expected)
-    except OSError:
-        previous = target.read_bytes()
-        if previous != expected:
-            return False
-        try:
-            if target.write_bytes(content) != len(content):
-                raise OSError("Incomplete profile write")
-            return True
-        except OSError:
-            _rollback_profile_write(target, previous)
-            raise
-
-
-@dataclass
-class _ProfileLink:
-    """Track the last known target contents across retries of the profile swap."""
-
-    text: str
-    target: Path
-    expected: bytes | None = None
-    save_settings: bool = True
-
-    def publish(self, path: Path, content: bytes) -> None:
-        """Once an editor changes the target, restore only the link on this and later attempts."""
-        if not self.save_settings:
+    def register_in_place(profile: str, port: int, config: dict[str, str]) -> None:
+        """Stand in for ``_register_profile``; like it, never fail the start."""
+        ports.append(port)
+        if register and not os.path.lexists(profile_env):
+            register(profile, port, config)
             return
         try:
-            if _write_link_target(self.target, content, expected=self.expected):
-                self.expected = content
-                return
-            self.save_settings = False
-            logger.warning(
-                "Hindsight profile %s: registered settings were not saved to %s because the file changed",
-                path,
-                self.target,
-            )
-        except _IncompleteProfileWrite:
-            pass  # Rollback already reported the damaged file.
-        except OSError:
-            logger.warning("Hindsight profile %s: registered settings were not saved to %s", path, self.target)
-
-
-def _restore_profile_link(path: Path, link: _ProfileLink, content: bytes, registered: bytes) -> bool:
-    """Publish the target before swapping the link back. Return False to recompute after an editor save."""
-    try:
-        with contextlib.ExitStack() as cleanup:
-            pending_link = path.with_name(f".{uuid.uuid4().hex}.tmp")
-            pending_link.symlink_to(link.text)
-            cleanup.callback(pending_link.unlink, missing_ok=True)
-            if path.read_bytes() != registered:
-                return False
-            link.publish(path, content)
-            for attempt in range(4):
-                if path.read_bytes() != registered:
-                    return False
-                try:
-                    os.replace(pending_link, path)
-                    break
-                except PermissionError:
-                    if attempt == 3:
-                        raise
-                    time.sleep(0.05)  # Windows can refuse the swap while another process has the file open.
-    except OSError:
-        logger.warning(
-            "Hindsight profile %s is a plain file. The link was not restored (%s) and later edits to the target "
-            "no longer reach the profile.",
-            path,
-            link.text,
-        )
-    return True
-
-
-@dataclass(frozen=True)
-class _QuotedValue:
-    """A saved value whose quotes embed's renderer would lose."""
-
-    raw: str
-    decoded: str
-
-
-def _restore_profile_quotes(content: bytes, quoted: dict[str, _QuotedValue]) -> bytes:
-    """Undo only a lossy decode by embed's renderer, keeping its template and intentional edits."""
-    lines = content.decode("utf-8").splitlines(keepends=True)
-    for found in _env_assignments(lines):
-        saved = quoted.get(found.key)
-        if saved is not None and found.value == saved.decoded:
-            lines[found.index] = lines[found.index].replace("=" + found.value, "=" + saved.raw, 1)
-    return "".join(lines).encode("utf-8")
-
-
-def _strip_profile_bom(profile: str) -> None:
-    """Remove a UTF-8 BOM from the profile env. hindsight-embed reads the file as plain UTF-8, so the BOM would
-    become part of the first key, and a database chosen there would be ignored by the daemon but not by Hermes."""
-    path = _embedded_profile_env_path({"profile": profile})
-    for _ in range(3):
+            _save_profile_port(profile_env, port)
+        except OSError as exc:
+            logger.warning("Could not save port %s in %s: %s", port, profile_env, exc)
         try:
-            content = path.read_bytes()
-        except FileNotFoundError:
-            return
-        if not content.startswith(BOM_UTF8):
-            return
-        if _write_link_target(path.resolve(), content.removeprefix(BOM_UTF8), expected=content):
-            return
-    raise OSError(f"Hindsight profile env {path} kept changing during BOM removal")
+            _record_profile_use(manager, profile)
+        except Exception as exc:
+            logger.warning("Could not list profile %r for the hindsight-embed CLI: %s", profile, exc)
+
+    manager._register_profile = register_in_place
+    return ports
 
 
-@contextlib.contextmanager
-def _preserve_profile_env(profile: str) -> Iterator[None]:
-    """Protect links and quoted values across hindsight-embed 1.3.1 registration, including daemon reuse.
-
-    Registration there replaces a linked profile env with a plain file and writes decoded values without their
-    quotes. Remove this workaround once the dependency floor reaches a release that does neither."""
-    path = _embedded_profile_env_path({"profile": profile})
-    target = path
-    link = None
-    before = b""
-    try:
-        if path.is_symlink():
-            found = os.readlink(path)
-            target = (path.parent / found).resolve()
-            if target.is_symlink():  # a loop: Python 3.13 and later return it instead of raising
-                raise OSError("symlink loop")
-            link = _ProfileLink(found, target)
-        with contextlib.suppress(FileNotFoundError):
-            before = path.read_bytes()
-            if link is not None:
-                link.expected = before
-    except (OSError, RuntimeError):  # RuntimeError: a loop on Python before 3.13
-        if link is not None:
-            link.save_settings = False
-        logger.warning("Could not inspect Hindsight profile env %s", path)
-
-    quoted: dict[str, _QuotedValue] = {}
-    for key, raw in _parse_simple_env(before.decode("utf-8", errors="replace"), unquote=False).items():
-        decoded = _unquote_env_value(raw)
-        if raw != decoded and _unquote_env_value(decoded.strip()) != decoded:
-            quoted[key] = _QuotedValue(raw, decoded)
-    try:
-        yield
-    finally:
-        try:
-            if (link is not None or quoted) and not path.is_symlink():
-                for _ in range(3):
-                    registered = path.read_bytes()
-                    content = _restore_profile_quotes(registered, quoted) if quoted else registered
-                    if link is not None:
-                        if _restore_profile_link(path, link, content, registered):
-                            break
-                    elif content == registered or _replace_profile_bytes(path, content, expected=registered):
-                        break
-                else:
-                    logger.warning("Hindsight profile env %s kept changing during restoration", path)
-        except (OSError, UnicodeError):
-            logger.warning("Could not restore Hindsight profile env %s (target %s)", path, target)
+def _record_profile_use(manager: Any, profile: str) -> None:
+    """List *profile* in hindsight-embed's metadata, as its ``create_profile`` does after writing the file."""
+    profiles = manager._profile_manager
+    metadata = profiles._load_metadata()
+    now = datetime.now(timezone.utc).isoformat()
+    metadata.profiles.setdefault(profile, {"created_at": now})["last_used"] = now
+    profiles._save_metadata(metadata)
 
 
 def _start_daemon(config: dict[str, str], profile: str) -> str:
@@ -523,24 +365,32 @@ def _start_daemon(config: dict[str, str], profile: str) -> str:
     from hindsight_embed import get_embed_manager
 
     manager = get_embed_manager()
-    try:
-        _strip_profile_bom(profile)
-        config = _pin_profile_database(manager, config, profile)
-    except OSError:
-        # A running daemon can be reused if the BOM could not be removed but the file is readable.
-        # In hindsight-embed 1.3.1 is_running calls get_url, which reads the same file and can raise.
-        # Never launch a daemon when the database choice is uncertain.
-        if manager.is_running(profile):
-            return manager.get_url(profile)
-        raise
-    with _preserve_profile_env(profile):
-        if _embed_scrubs_parent_env():
-            started = manager.ensure_running(config, profile)
-        else:
-            started = manager.is_running(profile) or _start_daemon_in_clean_child(config, profile)
+    profile_env = _embedded_profile_env_path({"profile": profile})
+    # An unreadable profile env (say, mode 000) raises here: whether to pin is unknown then, and the manager's own
+    # is_running reads the same file, so a running daemon could not be found either.
+    saved = _load_simple_env(profile_env)
+    if port := saved.pop(_API_PORT, None):
+        try:
+            _save_profile_port(profile_env, port)
+        except OSError as exc:
+            logger.warning("Port %s in %s is hidden by a byte order mark: %s", port, profile_env, exc)
+    # Hand the saved settings over as well: hindsight-embed reads the file as plain UTF-8, so a BOM hides the first
+    # one from it. It merges config over the file, so this changes nothing otherwise. Not the port, which it takes
+    # from the file alone.
+    config = {**{key: value for key, value in saved.items() if key.startswith("HINDSIGHT_")}, **config}
+    config = _pin_profile_database(manager, config, profile, saved)
+    ports: list[int] = []
+    if _embed_scrubs_parent_env():
+        ports = _take_over_registration(manager, profile_env)
+        started = manager.ensure_running(config, profile)
+        if started and not ports:
+            logger.warning("hindsight-embed did not register profile %r; check that %s is intact", profile, profile_env)
+    else:
+        started = manager.is_running(profile) or _start_daemon_in_clean_child(config, profile)
     if not started:
         raise RuntimeError(f"Failed to start the Hindsight daemon for profile {profile!r}")
-    return manager.get_url(profile)
+    # get_url reads the port from the file again, where an editor may have changed it since.
+    return f"http://127.0.0.1:{ports[-1]}" if ports else manager.get_url(profile)
 
 
 def _stop_daemon(profile: str) -> bool:
@@ -566,46 +416,27 @@ def _daemon_is_running(profile: str) -> bool:
         return False
 
 
-def _load_simple_env(path, *, unquote: bool = True) -> dict[str, str]:
+def _load_simple_env(path: Path, *, unquote: bool = True, encoding: str = "utf-8-sig") -> dict[str, str]:
     """Parse a KEY=VALUE env file the way the daemon does (``hindsight_embed.profile_manager.parse_env_file``):
     comments and blank lines skipped, ``export KEY=value`` accepted, one pair of matching surrounding quotes
     dropped, the last assignment of a key kept. utf-8-sig: also used on the Hermes .env during post_setup,
     where a Notepad BOM would stick to the first key. ``unquote=False`` keeps each value as written, quotes
     included, for a rewrite that must hand the daemon the same text it would have read."""
     try:
-        text = path.read_text(encoding="utf-8-sig", errors="replace")
+        text = path.read_text(encoding=encoding, errors="replace")
     except FileNotFoundError:  # not exists(): that also calls a file in an inaccessible folder missing
         return {}
-    return _parse_simple_env(text, unquote=unquote)
-
-
-def _parse_simple_env(text: str, *, unquote: bool) -> dict[str, str]:
-    """Read the last assignment of each key from one snapshot."""
     env: dict[str, str] = {}
-    for found in _env_assignments(text.splitlines()):
-        value = found.value.strip()
-        env[found.key] = _unquote_env_value(value) if unquote else value
-    return env
-
-
-@dataclass(frozen=True)
-class _EnvAssignment:
-    """One env line. The value is the literal text after '=' so quoted whitespace can be recovered."""
-
-    index: int
-    key: str
-    value: str
-
-
-def _env_assignments(lines: list[str]) -> Iterator[_EnvAssignment]:
-    for index, raw in enumerate(lines):
-        line = raw.rstrip("\r\n").lstrip()
+    for raw in text.splitlines():
+        line = raw.strip()
         if line.startswith("export "):
             line = line[len("export ") :]
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, value = line.split("=", 1)
-        yield _EnvAssignment(index, key.strip(), value)
+        value = value.strip()
+        env[key.strip()] = _unquote_env_value(value) if unquote else value
+    return env
 
 
 def _unquote_env_value(value: str) -> str:
@@ -741,6 +572,8 @@ def _validate_profile_env_permissions(profile_env: Path) -> None:
     """Post-write check: owner-only on POSIX (Windows ACLs aren't mode bits; skipped)."""
     if os.name != "posix":
         return
+    import stat
+
     if stat.S_IMODE(profile_env.stat().st_mode) != 0o600:
         with contextlib.suppress(OSError):
             os.chmod(profile_env, 0o600)
