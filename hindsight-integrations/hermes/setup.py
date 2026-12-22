@@ -81,7 +81,11 @@ def _prompt_embedded_llm(llm_provider: str, provider_config: dict, env_writes: d
     val = input(f"  LLM model [{current_model}]: ").strip()
     provider_config["llm_model"] = val or current_model
     llm_key = _secret_prompt("  LLM API key: ")
-    env_writes["HINDSIGHT_LLM_API_KEY"] = llm_key or _load_simple_env(hermes_env).get("HINDSIGHT_LLM_API_KEY", "")
+    # A blank prompt keeps the saved key as written: decoding it here and saving it back would strip one layer
+    # of quotes from a key that itself starts and ends with one, and the next reader would strip another.
+    env_writes["HINDSIGHT_LLM_API_KEY"] = llm_key or _load_simple_env(hermes_env, unquote=False).get(
+        "HINDSIGHT_LLM_API_KEY", ""
+    )
 
 
 def _check_mode_dependencies(mode: str) -> None:
@@ -193,10 +197,14 @@ def run_setup(provider, hermes_home: str, config: dict) -> None:
             materialized_config = json.loads(
                 (Path(hermes_home) / "hindsight" / "config.json").read_text(encoding="utf-8-sig")
             )
+        # Saved keys as written (see the key prompt above): the profile line is written back verbatim and the
+        # daemon decodes it once, as it did before this rewrite.
         llm_api_key = (
             env_writes.get("HINDSIGHT_LLM_API_KEY", "")
-            or _load_simple_env(hermes_env).get("HINDSIGHT_LLM_API_KEY", "")
-            or _load_simple_env(_embedded_profile_env_path(materialized_config)).get("HINDSIGHT_API_LLM_API_KEY", "")
+            or _load_simple_env(hermes_env, unquote=False).get("HINDSIGHT_LLM_API_KEY", "")
+            or _load_simple_env(_embedded_profile_env_path(materialized_config), unquote=False).get(
+                "HINDSIGHT_API_LLM_API_KEY", ""
+            )
         )
         _materialize_embedded_profile_env(materialized_config, llm_api_key=llm_api_key or None)
 
