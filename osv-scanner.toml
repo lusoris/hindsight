@@ -4,9 +4,10 @@
 # osv-scanner applies a config file only to lockfiles in its own directory, and
 # the gate passes no --config, so each lockfile directory with an exception keeps
 # its own osv-scanner.toml and no entry here hides an advisory in another
-# lockfile. Each entry names its category (D = 120-day rectification interval,
-# entered 2026-11-02) and the trigger that ends it. An entry past ignoreUntil
-# excuses nothing; renew it only with a fresh check of the trigger.
+# lockfile. Each entry names its category (A = the interval stated in the entry,
+# D = 120-day rectification interval) and the trigger that ends it. An entry
+# past ignoreUntil excuses nothing; renew it only with a fresh check of the
+# trigger.
 
 [[IgnoredVulns]]
 # diskcache pickle deserialization (CVE-2025-69872); Dependabot #327, root uv.lock, via llama-cpp-python (local-llm extra).
@@ -19,3 +20,9 @@ reason = "category D, entered 2026-11-02: no patched diskcache release exists (l
 id = "GHSA-c6wh-w8c3-cv3g"
 ignoreUntil = 2027-04-13
 reason = "category D, entered 2026-12-14: fixed only in glob 14.0.6, and glob 7.2.3 sits under @jest/reporters, jest-config and jest-runtime 29.7.0 (latest 29.x, ^7.1.3) and test-exclude 6.0.0 (^7.1.4), checked with npm view <parent>@<major> dependencies.glob on 2026-12-14; an override to glob 14 breaks them, because glob 14 has no default export and is not a function: @jest/reporters throws on a per-path coverageThreshold and test-exclude 6 cannot promisify it (run 2026-12-14 with jest 29.7.0 and glob 14.0.7); jest 30 is a major upgrade of the TypeScript client test runner. Dev-only test tooling with patterns from jest config. Trigger: the TypeScript client moving to jest 30 (glob ^13 parents), then a root package.json override to glob 14.0.6, the first release that fixes it (the integration manifests' overrides do not reach this lockfile), or a glob 7.x fix."
+
+[[IgnoredVulns]]
+# pillow: ImageMath integer division by -1 crashes the process; uv.lock.
+id = "GHSA-rr9w-vmjp-9cg9"
+ignoreUntil = 2027-01-16
+reason = "category A, entered 2026-12-22, stated interval 25 days: no patched pillow release exists (13.0.0 of 2026-10-16 is the latest and is affected); the fix is merged upstream since 2026-11-27 and the 13.1.0 milestone is due 2027-01-02. Only a caller of PIL.ImageMath is affected: no file in this repository names ImageMath, and in the packages installed from this lockfile only pillow's own ImageMath.py does (searched 2026-12-22). Trigger: pillow 13.1.0, or any earlier release that contains the fix."
