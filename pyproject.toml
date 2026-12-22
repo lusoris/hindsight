@@ -14,8 +14,11 @@ dev-dependencies = []
 # (beautifulsoup4 via markitdown); soupsieve 4.x needs Python >= 3.11.5, so the
 # environments line narrows the lock to those interpreters. uv sync on Python
 # 3.11.0-3.11.4 refuses this lock; published package metadata is unchanged.
+# The upper bound is there because litellm 1.114.2 has Python 3.15 markers, which
+# make uv resolve 3.15 separately, and onnxruntime (up to 1.32.0) has no cp315
+# wheels. Drop it once onnxruntime ships them.
 constraint-dependencies = ["onnxruntime>=1.24.1; sys_platform != 'win32'", "soupsieve>=4.0.0"]
-environments = ["python_full_version >= '3.11.5'"]
+environments = ["python_full_version >= '3.11.5' and python_full_version < '3.15'"]
 
 # Codacy's ruff runner passes the root config it finds first as `--config`, and
 # measured on Codacy it is not ruff.toml (its I001 findings follow the ruff defaults:

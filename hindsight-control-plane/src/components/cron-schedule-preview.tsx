@@ -2,7 +2,7 @@
 
 import { useTranslations } from "next-intl";
 import cronstrue from "cronstrue";
-import { CronExpressionParser } from "cron-parser";
+import { describableCron, parseRefreshCron } from "@/lib/cron";
 import { formatRelativeTime } from "@/lib/relative-time";
 
 /**
@@ -26,8 +26,8 @@ export function CronSchedulePreview({
   let human = "";
   const nextRuns: Date[] = [];
   try {
-    human = cronstrue.toString(expr, { throwExceptionOnParseError: true });
-    const it = CronExpressionParser.parse(expr, { tz: "UTC" });
+    human = cronstrue.toString(describableCron(expr), { throwExceptionOnParseError: true });
+    const it = parseRefreshCron(expr);
     for (let i = 0; i < 3; i++) nextRuns.push(it.next().toDate());
   } catch {
     return (
@@ -37,6 +37,7 @@ export function CronSchedulePreview({
     );
   }
 
+  const second = nextRuns.some((d) => d.getUTCSeconds()) ? "2-digit" : undefined;
   const fmtUtc = (d: Date) =>
     d.toLocaleString("en-GB", {
       timeZone: "UTC",
@@ -44,6 +45,7 @@ export function CronSchedulePreview({
       month: "short",
       hour: "2-digit",
       minute: "2-digit",
+      second,
       hour12: false,
     });
   const fmtLocal = (d: Date) =>
@@ -52,6 +54,7 @@ export function CronSchedulePreview({
       month: "short",
       hour: "2-digit",
       minute: "2-digit",
+      second,
       hour12: false,
     });
 
