@@ -12,11 +12,16 @@ describe("nextCronRun", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllEnvs();
   });
 
-  it("returns the next run in UTC", () => {
-    expect(nextCronRun("0 3 * * *")?.toISOString()).toBe("2026-02-24T03:00:00.000Z");
-  });
+  it.each(["UTC", "America/New_York", "Asia/Tokyo"])(
+    "returns the next run in UTC when the local time zone is %s",
+    (zone) => {
+      vi.stubEnv("TZ", zone);
+      expect(nextCronRun("0 3 * * *")?.toISOString()).toBe("2026-02-24T03:00:00.000Z");
+    }
+  );
 
   it.each([
     ["0 3 * * THU", "2026-02-26T03:00:00.000Z"],
