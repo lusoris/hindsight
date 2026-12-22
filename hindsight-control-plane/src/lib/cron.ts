@@ -125,8 +125,12 @@ const HAS_WHOLE_CYCLE = /(?:^|,)(\w+)-\1(?!\w)/i;
 const EVERY_WEEKDAY = "0,1,2,3,4,5,6";
 const DAYS_1_TO_30 = Array.from({ length: 30 }, (_, i) => `${i + 1},`).join("");
 
-/** The expression to describe in words: as typed where cronstrue reads it correctly. */
+/**
+ * The expression to describe in words: as typed where cronstrue reads it
+ * correctly. Throws for every schedule that parseRefreshCron refuses.
+ */
 export function describableCron(cron: string): string {
+  parseRefreshCron(cron);
   const fields = splitFields(cron);
   const expanded = expandFields(fields);
   // A schedule runs on the days of either day field, so one full field means daily.

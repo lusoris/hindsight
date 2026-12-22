@@ -226,7 +226,7 @@ function CronField({
   );
 }
 
-// "0 * * * *" -> "Every hour"; the raw expression when cronstrue can't read it.
+// "0 * * * *" -> "Every hour"; the raw expression when it is invalid.
 function describeCron(cron: string): string {
   try {
     return cronstrue.toString(describableCron(cron), { throwExceptionOnParseError: true });

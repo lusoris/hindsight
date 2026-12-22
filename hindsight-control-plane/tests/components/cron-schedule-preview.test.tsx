@@ -11,7 +11,6 @@ import { CronSchedulePreview } from "@/components/cron-schedule-preview";
 afterEach(cleanup);
 
 describe("CronSchedulePreview", () => {
-  // The first is refused by the description, the second only by the schedule parser.
   it.each(["H 0 * * *", "0 0 1 * 1#2"])("shows the invalid message for %s", (cron) => {
     render(<CronSchedulePreview cron={cron} />);
     expect(screen.getByText("invalid")).toBeTruthy();

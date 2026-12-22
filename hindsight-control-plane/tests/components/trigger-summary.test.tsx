@@ -24,8 +24,17 @@ describe("TriggerSummary schedules", () => {
     expect(screen.getByText("triggerFullRefreshChip: At 04:00:30 AM")).toBeTruthy();
   });
 
-  it("shows a schedule that the server rejects as typed", () => {
-    render(<TriggerSummary form={triggerFormFromTrigger({ refresh_cron: "@weekdays" })} />);
-    expect(screen.getByText("@weekdays")).toBeTruthy();
-  });
+  it.each(["@weekdays", "0 3 */1 * MON#2", "0 0 31 2 1"])(
+    "shows the invalid schedule %s as typed",
+    (cron) => {
+      const form = triggerFormFromTrigger({
+        mode: "delta",
+        refresh_cron: cron,
+        full_refresh_cron: cron,
+      });
+      render(<TriggerSummary form={form} />);
+      expect(screen.getByText(cron)).toBeTruthy();
+      expect(screen.getByText(`triggerFullRefreshChip: ${cron}`)).toBeTruthy();
+    }
+  );
 });
