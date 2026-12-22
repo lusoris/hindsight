@@ -552,7 +552,7 @@ def test_missing_default_index_fails_closed(repo: Path, monkeypatch: pytest.Monk
     monkeypatch.chdir(root)
     path = _exceptions(root)
     index = _hook_git_dir().resolve() / "index"
-    index.unlink()
+    index.replace(index.parent / "index.moved")
     if mode == "fallback":
         monkeypatch.setenv("GIT_INDEX_FILE", str(repo / ".git/index"))
     run = _run_discovery() if mode == "discovery" else _run_files(path)
