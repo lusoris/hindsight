@@ -31,6 +31,10 @@ logger = logging.getLogger(__name__.rpartition(".")[0])
 # vars". See #13125.
 _PORT_HEALTH_GRACE_ENV = "HINDSIGHT_EMBED_PORT_HEALTH_GRACE_TIMEOUT"
 
+# The daemon's database: hindsight-embed reads the first name before the second.
+_EMBED_DATABASE_URL = "HINDSIGHT_EMBED_API_DATABASE_URL"
+_API_DATABASE_URL = "HINDSIGHT_API_DATABASE_URL"
+
 # Stale embedded-daemon connection markers (client recreated, operation retried once).
 _RETRIABLE_CONNECTION_MARKERS = (
     "cannot connect to host",
@@ -224,6 +228,70 @@ def _installed_api_binary_exists() -> bool:
     return any(shutil.which("hindsight-api", path=path) for path in candidates if path)
 
 
+def _pg0_instance(url: str) -> str | None:
+    """The instance a ``pg0://[user[:password]@]instance[:port][?settings]`` URL names, else None. The URL may carry
+    a port, credentials or settings for the profile's own instance, which a pin would drop."""
+    if not url.startswith("pg0://"):
+        return None
+    return url.removeprefix("pg0://").rsplit("@", 1)[-1].partition("?")[0].partition(":")[0]
+
+
+def _database_pin(manager: Any, profile: str) -> str | None:
+    """The profile's own pg0 URL when an inherited database URL would move *profile* off it, else None.
+
+    The hindsight-embed releases this plugin allowed before (< 1) ignored ``HINDSIGHT_API_DATABASE_URL``
+    and always used the profile's own pg0. Since 1.2.0 the daemon connects to that URL, so an update alone
+    would hide every stored memory and send new ones to another database. A profile whose pg0 exists keeps
+    it, unless ``HINDSIGHT_EMBED_API_DATABASE_URL`` was chosen in the profile env or the environment."""
+    on_disk = _load_simple_env(_embedded_profile_env_path({"profile": profile}))
+    if on_disk.get(_EMBED_DATABASE_URL) or os.environ.get(_EMBED_DATABASE_URL):
+        return None  # chosen on purpose
+    url = on_disk.get(_API_DATABASE_URL) or os.environ.get(_API_DATABASE_URL)
+    if not url:
+        return None
+    own = manager.get_database_url(profile)
+    if (
+        _pg0_instance(url) == _pg0_instance(own)
+        or not (Path.home() / ".pg0" / "instances" / own.removeprefix("pg0://")).is_dir()
+    ):
+        return None
+    return own
+
+
+_PINNED_PROFILES: set[str] = set()
+
+
+def _pin_profile_database(manager: Any, config: dict[str, str], profile: str) -> dict[str, str]:
+    """*config* with the profile's own database added when an inherited URL would move it (see _database_pin).
+
+    The pin travels in the config handed to ``ensure_running``, never in a file: hindsight-embed 1.3.1 merges
+    that config over the profile env and reads ``HINDSIGHT_EMBED_API_DATABASE_URL`` from it first when it
+    launches a daemon (``resolve_database_url``), and its profile registration keeps only ``HINDSIGHT_API_*``
+    keys. So the pin applies exactly at the manager's own launch decision, whether a daemon was running or
+    not, and the profile env stays the user's. A daemon started outside Hermes (the ``hindsight-embed`` CLI)
+    gets no pin; the warning says how to make it permanent."""
+    own = _database_pin(manager, profile)
+    if own is None:
+        # Hand a choice saved in the profile env over too: hindsight-embed reads the file as plain UTF-8, so a
+        # BOM hides the first key from it, and the daemon would then follow an inherited URL.
+        chosen = _load_simple_env(_embedded_profile_env_path({"profile": profile})).get(_EMBED_DATABASE_URL)
+        return {**config, _EMBED_DATABASE_URL: chosen} if chosen else config
+    if profile not in _PINNED_PROFILES:
+        _PINNED_PROFILES.add(profile)
+        # Never log the URL itself: it can hold a password.
+        logger.warning(
+            "%s is set, but profile %r already has its own database; a daemon Hermes starts for it uses that one. "
+            "A daemon started outside Hermes, including one already running, uses the other database: add %s=%s "
+            "to %s to keep it everywhere, or set it to the other database's URL to move.",
+            _API_DATABASE_URL,
+            profile,
+            _EMBED_DATABASE_URL,
+            own,
+            _embedded_profile_env_path({"profile": profile}),
+        )
+    return {**config, _EMBED_DATABASE_URL: own}
+
+
 def _start_daemon(config: dict[str, str], profile: str) -> str:
     """Start (or reuse) the out-of-process daemon for *profile* and return its base URL.
 
@@ -242,6 +310,9 @@ def _start_daemon(config: dict[str, str], profile: str) -> str:
     from hindsight_embed import get_embed_manager
 
     manager = get_embed_manager()
+    # An unreadable profile env (say, mode 000) raises here: whether to pin is unknown then, and the manager's own
+    # is_running reads the same file, so a running daemon could not be found either.
+    config = _pin_profile_database(manager, config, profile)
     if _embed_scrubs_parent_env():
         started = manager.ensure_running(config, profile)
     else:
@@ -274,17 +345,34 @@ def _daemon_is_running(profile: str) -> bool:
         return False
 
 
-def _load_simple_env(path) -> dict[str, str]:
-    """Parse a KEY=VALUE env file (comments/blank lines ignored). utf-8-sig: also used
-    on the Hermes .env during post_setup, where a Notepad BOM would stick to the first key."""
-    if not path.exists():
+def _load_simple_env(path, *, unquote: bool = True) -> dict[str, str]:
+    """Parse a KEY=VALUE env file the way the daemon does (``hindsight_embed.profile_manager.parse_env_file``):
+    comments and blank lines skipped, ``export KEY=value`` accepted, one pair of matching surrounding quotes
+    dropped, the last assignment of a key kept. utf-8-sig: also used on the Hermes .env during post_setup,
+    where a Notepad BOM would stick to the first key. ``unquote=False`` keeps each value as written, quotes
+    included, for a rewrite that must hand the daemon the same text it would have read."""
+    try:
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+    except FileNotFoundError:  # not exists(): that also calls a file in an inaccessible folder missing
         return {}
-    pairs = (
-        line.split("=", 1)
-        for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
-        if line and not line.startswith("#") and "=" in line
-    )
-    return {key.strip(): value.strip() for key, value in pairs}
+    env: dict[str, str] = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("export "):
+            line = line[len("export ") :]
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        value = value.strip()
+        env[key.strip()] = _unquote_env_value(value) if unquote else value
+    return env
+
+
+def _unquote_env_value(value: str) -> str:
+    """Drop one pair of matching surrounding quotes, as ``parse_env_file`` does."""
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    return value
 
 
 def _embedded_profile_env_path(config: dict[str, Any]) -> Path:
@@ -428,10 +516,17 @@ def _materialize_embedded_profile_env(config: dict[str, Any], *, llm_api_key: st
     profile_env = _embedded_profile_env_path(config)
     profile_env.parent.mkdir(parents=True, exist_ok=True)
     env_values = _build_embedded_profile_env(config, llm_api_key=llm_api_key)
-    # Keep the keys this plugin does not own (see _PLUGIN_PROFILE_ENV_KEYS).
-    for key, value in _load_simple_env(profile_env).items():
+    # Keep values as written where they stay the same: the keys this plugin does not own (see
+    # _PLUGIN_PROFILE_ENV_KEYS), and owned keys whose value did not change (a saved LLM key the build fell back
+    # to). The daemon unquotes on read, so writing the decoded value would strip one more layer of quotes from
+    # a value that itself starts and ends with one, on every rewrite.
+    # One read: a second one could see an editor's save, which would then make a configured value look unchanged
+    # and be replaced by the saved one.
+    for key, value in _load_simple_env(profile_env, unquote=False).items():
         if key not in _PLUGIN_PROFILE_ENV_KEYS:
             env_values.setdefault(key, value)
+        elif env_values.get(key) == _unquote_env_value(value):
+            env_values[key] = value
     content = "".join(f"{key}={value}\n" for key, value in env_values.items())
     try:
         _secure_write_profile_env(profile_env, content)
