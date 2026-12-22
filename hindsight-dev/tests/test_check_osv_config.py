@@ -177,11 +177,12 @@ def test_each_evidence_path_must_exist(repo: Path) -> None:
         "Evidence: source.py. Evidence: nested. Trigger: a fix.",
         "Evidence: source.py. Trigger: a fix. Evidence: nested/data.py.",
         "Evidence: source.py without a trigger.",
+        "Local use only.Evidence: source.py. Trigger: a fix.",
         "Trigger: a fix. Evidence: source.py. Trigger: another fix.",
     ],
 )
 def test_malformed_evidence_fails(repo: Path, reason: str) -> None:
-    """Reject missing, repeated and out-of-order evidence clauses."""
+    """Reject missing, repeated, unseparated and out-of-order evidence clauses."""
     path = _exceptions(repo / "nested", ("GHSA-a", reason))
     errors = _check_file(path)
     assert len(errors) == 1 and "Evidence:" in errors[0]
@@ -469,6 +470,42 @@ def test_external_hook_index_follows_the_git_directory(
     assert run.returncode == 1, run.stdout
     assert f"'{evidence}' must be a tracked file" in run.stderr
     assert ("using its default index" in run.stderr) == (origin == "other-repo")
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["main", "linked"])
+@pytest.mark.parametrize("relative", [False, True], ids=["absolute", "relative"])
+def test_external_hook_index_from_outside_worktree(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, linked: bool, relative: bool
+) -> None:
+    """An explicit Git directory owns the external index even when the caller is outside its worktree."""
+    root = _committed_worktree(repo, linked=linked)
+    monkeypatch.chdir(root)
+    git_dir = _hook_git_dir().resolve()
+    monkeypatch.chdir(root.parent)
+    external = root.parent / "external-index"
+    monkeypatch.setenv("GIT_DIR", str(git_dir))
+    monkeypatch.setenv("GIT_WORK_TREE", str(root))
+    monkeypatch.setenv("GIT_INDEX_FILE", "external-index" if relative else str(external))
+    # Git writes a relative index under the outside caller's directory. Only the default tracks source.py.
+    subprocess.run(["git", "read-tree", "--empty"], check=True)
+    assert external.is_file()
+    path = _exceptions(root, ("GHSA-a", "Evidence: source.py. Trigger: a fix."))
+    run = _run_files(path)
+    assert run.returncode == 1, run.stdout
+    assert "'source.py' must be a tracked file" in run.stderr
+    assert "using its default index" not in run.stderr
+
+
+def test_external_hook_index_without_an_owner_fails_closed(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An outside caller cannot silently substitute the config's default index for an unowned index."""
+    external = repo.parent / "external-index"
+    monkeypatch.setenv("GIT_INDEX_FILE", str(external))
+    subprocess.run(["git", "-C", repo, "read-tree", "--empty"], check=True)
+    path = _exceptions(repo, ("GHSA-a", "Evidence: source.py. Trigger: a fix."))
+    run = _run_files(path)
+    assert run.returncode != 0, run.stdout
+    assert "cannot determine" in run.stderr and str(external) in run.stderr
+    assert "using its default index" not in run.stderr
 
 
 def test_discovery_ignores_a_foreign_index(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:

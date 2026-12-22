@@ -48,7 +48,8 @@ hook_index=
 hook_git_dir=
 hook_root=
 if [[ -n ${GIT_INDEX_FILE:-} ]]; then
-    if [[ $(git rev-parse --is-inside-work-tree 2>/dev/null) == true ]]; then
+    # An explicit GIT_DIR still identifies the owner outside GIT_WORK_TREE.
+    if [[ -n ${GIT_DIR:-} || $(git rev-parse --is-inside-work-tree 2>/dev/null) == true ]]; then
         git rev-parse --absolute-git-dir | resolve_git_path > "$tmp/hook-git-dir"
         IFS= read -r -d '' hook_git_dir < "$tmp/hook-git-dir"
         # With only GIT_DIR set, --show-toplevel names the current directory, so
@@ -57,7 +58,8 @@ if [[ -n ${GIT_INDEX_FILE:-} ]]; then
             git rev-parse --show-toplevel | resolve_git_path > "$tmp/hook-root"
             IFS= read -r -d '' hook_root < "$tmp/hook-root"
         fi
-        # Let Git resolve a relative GIT_INDEX_FILE from the worktree root.
+        # Git resolves a relative index from the root inside the worktree,
+        # and from the caller's directory outside it.
         git rev-parse --path-format=absolute --git-path index | resolve_git_path > "$tmp/hook-index"
     else
         printf '%s\n' "$GIT_INDEX_FILE" | resolve_git_path > "$tmp/hook-index"
@@ -78,6 +80,11 @@ while [[ -n $candidate && $candidate != / ]]; do
         break
     fi
 done
+
+if [[ -n $hook_index && -z $index_git_dir && -z $hook_git_dir ]]; then
+    echo "check-osv-config: cannot determine the owner of GIT_INDEX_FILE $hook_index" >&2
+    exit 1
+fi
 
 selected_root=
 select_index() {
