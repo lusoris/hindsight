@@ -683,6 +683,69 @@ def managed_profile(hermes_env: Path, registering_manager: DaemonEmbedManager) -
     return ManagedProfile(path, target)
 
 
+@pytest.mark.parametrize("kind", ["existing", "dangling", "in-place"])
+def test_registration_keeps_an_editor_save_to_the_link_target(
+    monkeypatch: pytest.MonkeyPatch,
+    managed_profile: ManagedProfile,
+    registering_manager: DaemonEmbedManager,
+    caplog: pytest.LogCaptureFixture,
+    kind: str,
+) -> None:
+    """Keep a direct save even if it lands between a refused rename and the in-place write."""
+    path = managed_profile.path
+    target = managed_profile.target
+    link = os.readlink(path)
+    if kind == "dangling":
+        target.unlink()
+    saved = b"HINDSIGHT_API_PORT=9200\nUSER_ADDED=keep-me\n"
+    replace = os.replace
+
+    def save_before_fallback(src: str | Path, dst: str | Path) -> None:
+        """A read-only directory can still contain a writable file."""
+        if Path(dst) == target:
+            target.write_bytes(saved)
+            raise PermissionError("cannot replace")
+        replace(src, dst)
+
+    with embedded._preserve_profile_env("hermes"):
+        assert registering_manager.ensure_running(_REGISTER_CONFIG, "hermes")
+        if kind == "in-place":
+            monkeypatch.setattr(os, "replace", save_before_fallback)
+        else:
+            target.write_bytes(saved)
+
+    assert os.readlink(path) == link
+    assert target.read_bytes() == saved
+    assert registering_manager.get_url("hermes") == "http://127.0.0.1:9200"
+    assert len(caplog.records) == 1 and caplog.records[0].levelno == logging.WARNING
+    message = caplog.messages[0]
+    assert str(path) in message and str(target) in message
+    assert "registered settings were not saved" in message and "file changed" in message
+    assert "keep-me" not in message and "gpt" not in message
+
+
+def test_registration_keeps_a_target_it_could_not_read(
+    monkeypatch: pytest.MonkeyPatch, managed_profile: ManagedProfile, registering_manager: DaemonEmbedManager
+) -> None:
+    """A failed snapshot gives no permission to overwrite an existing target."""
+    path = managed_profile.path
+    target = managed_profile.target
+    original = target.read_bytes()
+    read = Path.read_bytes
+
+    def refuse_snapshot(self: Path) -> bytes:
+        """Fail only the inspection before registration."""
+        if self == path and self.is_symlink():
+            raise PermissionError("cannot read profile")
+        return read(self)
+
+    monkeypatch.setattr(Path, "read_bytes", refuse_snapshot)
+    with embedded._preserve_profile_env("hermes"):
+        assert registering_manager.ensure_running(_REGISTER_CONFIG, "hermes")
+    assert path.is_symlink() and path.resolve() == target
+    assert target.read_bytes() == original
+
+
 @pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="root bypasses POSIX write permissions")
 @pytest.mark.parametrize("writable", [True, False])
 def test_registration_in_a_read_only_directory(

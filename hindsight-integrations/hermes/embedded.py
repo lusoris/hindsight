@@ -284,8 +284,8 @@ def _pin_profile_database(manager: Any, config: dict[str, str], profile: str) ->
     return {**config, _EMBED_DATABASE_URL: own}
 
 
-def _replace_profile_bytes(target: Path, content: bytes, mode: int = 0o600, *, expected: bytes | None = None) -> bool:
-    """Publish a complete file in one rename, returning False if an editor changed the snapshot."""
+def _replace_profile_bytes(target: Path, content: bytes, mode: int = 0o600, *, expected: bytes | None) -> bool:
+    """Publish a complete file only if the snapshot still matches. None means the file was missing."""
     with contextlib.ExitStack() as cleanup:
         with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as tmp:
             cleanup.callback(Path(tmp.name).unlink, missing_ok=True)
@@ -293,8 +293,15 @@ def _replace_profile_bytes(target: Path, content: bytes, mode: int = 0o600, *, e
             tmp.flush()
             os.chmod(tmp.name, mode)
             os.fsync(tmp.fileno())
+        if expected is None:
+            # A hard link publishes the staged file without replacing a newly created target.
+            try:
+                os.link(tmp.name, target)
+            except FileExistsError:
+                return False
+            return True
         # Editors take no lock, so the window between the last check and the write cannot be closed.
-        if expected is not None and target.read_bytes() != expected:
+        if target.read_bytes() != expected:
             return False
         os.replace(tmp.name, target)
         return True
@@ -317,20 +324,19 @@ def _rollback_profile_write(target: Path, previous: bytes) -> None:
     raise _IncompleteProfileWrite(target)
 
 
-def _write_link_target(target: Path, content: bytes, *, expected: bytes | None = None) -> bool:
+def _write_link_target(target: Path, content: bytes, *, expected: bytes | None) -> bool:
     """Preserve mode even on an in-place write. Return False if the source changed before publication."""
+    if expected is None:
+        return _replace_profile_bytes(target, content, expected=None)
     try:
         mode = stat.S_IMODE(target.stat().st_mode)
     except FileNotFoundError:
-        # A dangling link has no file to update in place.
-        if expected is not None:
-            raise
-        return _replace_profile_bytes(target, content)
+        return False
     try:
         return _replace_profile_bytes(target, content, mode, expected=expected)
     except OSError:
         previous = target.read_bytes()
-        if expected is not None and previous != expected:
+        if previous != expected:
             return False
         try:
             if target.write_bytes(content) != len(content):
@@ -341,21 +347,45 @@ def _write_link_target(target: Path, content: bytes, *, expected: bytes | None =
             raise
 
 
-def _restore_profile_link(path: Path, link: str, target: Path, content: bytes, registered: bytes) -> bool:
+@dataclass
+class _ProfileLink:
+    """Track the last known target contents across retries of the profile swap."""
+
+    text: str
+    target: Path
+    expected: bytes | None = None
+    save_settings: bool = True
+
+    def publish(self, path: Path, content: bytes) -> None:
+        """Once an editor changes the target, restore only the link on this and later attempts."""
+        if not self.save_settings:
+            return
+        try:
+            if _write_link_target(self.target, content, expected=self.expected):
+                self.expected = content
+                return
+            self.save_settings = False
+            logger.warning(
+                "Hindsight profile %s: registered settings were not saved to %s because the file changed",
+                path,
+                self.target,
+            )
+        except _IncompleteProfileWrite:
+            pass  # Rollback already reported the damaged file.
+        except OSError:
+            logger.warning("Hindsight profile %s: registered settings were not saved to %s", path, self.target)
+
+
+def _restore_profile_link(path: Path, link: _ProfileLink, content: bytes, registered: bytes) -> bool:
     """Publish the target before swapping the link back. Return False to recompute after an editor save."""
     try:
         with contextlib.ExitStack() as cleanup:
             pending_link = path.with_name(f".{uuid.uuid4().hex}.tmp")
-            pending_link.symlink_to(link)
+            pending_link.symlink_to(link.text)
             cleanup.callback(pending_link.unlink, missing_ok=True)
             if path.read_bytes() != registered:
                 return False
-            try:
-                _write_link_target(target, content)
-            except _IncompleteProfileWrite:
-                pass  # Rollback already reported the damaged file.
-            except OSError:
-                logger.warning("Hindsight profile %s: registered settings were not saved to %s", path, target)
+            link.publish(path, content)
             for attempt in range(4):
                 if path.read_bytes() != registered:
                     return False
@@ -371,7 +401,7 @@ def _restore_profile_link(path: Path, link: str, target: Path, content: bytes, r
             "Hindsight profile %s is a plain file. The link was not restored (%s) and later edits to the target "
             "no longer reach the profile.",
             path,
-            link,
+            link.text,
         )
     return True
 
@@ -418,10 +448,14 @@ def _preserve_profile_env(profile: str) -> Iterator[None]:
             target = (path.parent / found).resolve()
             if target.is_symlink():  # a loop: Python 3.13 and later return it instead of raising
                 raise OSError("symlink loop")
-            link = found
-        if path.exists():
+            link = _ProfileLink(found, target)
+        with contextlib.suppress(FileNotFoundError):
             before = path.read_bytes()
+            if link is not None:
+                link.expected = before
     except (OSError, RuntimeError):  # RuntimeError: a loop on Python before 3.13
+        if link is not None:
+            link.save_settings = False
         logger.warning("Could not inspect Hindsight profile env %s", path)
 
     quoted = {}
@@ -438,7 +472,7 @@ def _preserve_profile_env(profile: str) -> Iterator[None]:
                     registered = path.read_bytes()
                     content = _restore_profile_quotes(registered, quoted) if quoted else registered
                     if link is not None:
-                        if _restore_profile_link(path, link, target, content, registered):
+                        if _restore_profile_link(path, link, content, registered):
                             break
                     elif content == registered or _replace_profile_bytes(path, content, expected=registered):
                         break
