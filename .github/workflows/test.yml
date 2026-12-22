@@ -136,6 +136,7 @@ jobs:
             - 'hindsight-clients/go/**'
           control-plane:
             - 'hindsight-control-plane/**'
+            - 'scripts/vitest/**'
             - 'package.json'
             - 'package-lock.json'
           cli:
@@ -167,6 +168,7 @@ jobs:
             - 'hindsight-embed/**'
           all-npm:
             - 'hindsight-all-npm/**'
+            - 'scripts/vitest/**'
             - 'package.json'
             - 'package-lock.json'
           hindsight-all:
@@ -191,11 +193,14 @@ jobs:
             - '!hindsight-system-tests/**'
           integrations-openclaw:
             - 'hindsight-integrations/openclaw/**'
+            - 'scripts/vitest/**'
           integrations-ai-sdk:
             - 'hindsight-integrations/ai-sdk/**'
+            - 'scripts/vitest/**'
             - 'hindsight-integrations/_shared/ts/**'
           integrations-eliza:
             - 'hindsight-integrations/eliza/**'
+            - 'scripts/vitest/**'
             - 'hindsight-integrations/_shared/ts/**'
           integrations-agent-framework:
             - 'hindsight-integrations/agent-framework/**'
@@ -203,9 +208,11 @@ jobs:
             - 'hindsight-integrations/composio/**'
           integrations-chat:
             - 'hindsight-integrations/chat/**'
+            - 'scripts/vitest/**'
             - 'hindsight-integrations/_shared/ts/**'
           integrations-coding-agents:
             - 'hindsight-integrations/coding-agents/**'
+            - 'scripts/vitest/**'
           integrations-github-copilot:
             - 'hindsight-integrations/github-copilot/**'
             - 'hindsight-integrations/_shared/integration_testing/**'
@@ -243,8 +250,10 @@ jobs:
             - 'hindsight-integrations/haystack/**'
           integrations-paperclip:
             - 'hindsight-integrations/paperclip/**'
+            - 'scripts/vitest/**'
           integrations-eve:
             - 'hindsight-integrations/eve/**'
+            - 'scripts/vitest/**'
           integrations-cursor:
             - 'hindsight-integrations/cursor/**'
           integrations-zed:
@@ -253,10 +262,12 @@ jobs:
             - 'hindsight-integrations/agent-plugin/**'
           integrations-n8n:
             - 'hindsight-integrations/n8n/**'
+            - 'scripts/vitest/**'
           integrations-zapier:
             - 'hindsight-integrations/zapier/**'
           integrations-cloudflare-oauth-proxy:
             - 'hindsight-integrations/cloudflare-oauth-proxy/**'
+            - 'scripts/vitest/**'
           integrations-superagent:
             - 'hindsight-integrations/superagent/**'
           integrations-lockfiles:
@@ -294,10 +305,12 @@ jobs:
             - 'hindsight-integrations/vapi/**'
           integrations-flowise:
             - 'hindsight-integrations/flowise/**'
+            - 'scripts/vitest/**'
           integrations-google-adk:
             - 'hindsight-integrations/google-adk/**'
           integrations-obsidian:
             - 'hindsight-integrations/obsidian/**'
+            - 'scripts/vitest/**'
           integrations-omo:
             - 'hindsight-integrations/omo/**'
           integrations-roo-code:
@@ -312,6 +325,10 @@ jobs:
             - '.codacy.yml'
             - 'hindsight-dev/**'
             - 'scripts/dev/**'
+            # test_vitest_setup.py discovers consumers from manifests and checks their setup files.
+            - '**/package.json'
+            - '**/vitest.config.*'
+            - 'scripts/vitest/**'
             - 'scripts/check-scanner-suppressions.*'
             # test_check_osv_config.py tests the OSV trigger check.
             - 'scripts/check-osv-config.py'
