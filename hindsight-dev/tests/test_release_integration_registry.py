@@ -61,7 +61,7 @@ def _node_majors(job: dict[str, Any]) -> list[int]:
     return [int(version.split(".")[0]) for version in versions if version[:1].isdigit()]
 
 
-def test_release_builds_on_a_node_every_integration_accepts():
+def test_release_builds_on_a_node_every_integration_accepts() -> None:
     """One release job installs and builds every TypeScript integration. If an integration's CI job needs a newer
     Node, its pull requests pass and its release fails, after the version tag is already pushed."""
     release = yaml.safe_load((WORKFLOWS / "release-integration.yml").read_text())

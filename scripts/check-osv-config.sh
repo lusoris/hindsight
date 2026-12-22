@@ -52,12 +52,6 @@ if [[ -n ${GIT_INDEX_FILE:-} ]]; then
     if [[ -n ${GIT_DIR:-} || $(git rev-parse --is-inside-work-tree 2>/dev/null) == true ]]; then
         git rev-parse --absolute-git-dir | resolve_git_path > "$tmp/hook-git-dir"
         IFS= read -r -d '' hook_git_dir < "$tmp/hook-git-dir"
-        # With only GIT_DIR set, --show-toplevel names the current directory, so
-        # the worktree root counts only when GIT_WORK_TREE states it.
-        if [[ -n ${GIT_WORK_TREE:-} ]]; then
-            git rev-parse --show-toplevel | resolve_git_path > "$tmp/hook-root"
-            IFS= read -r -d '' hook_root < "$tmp/hook-root"
-        fi
         # Git resolves a relative index from the root inside the worktree,
         # and from the caller's directory outside it.
         git rev-parse --path-format=absolute --git-path index | resolve_git_path > "$tmp/hook-index"
@@ -65,6 +59,12 @@ if [[ -n ${GIT_INDEX_FILE:-} ]]; then
         printf '%s\n' "$GIT_INDEX_FILE" | resolve_git_path > "$tmp/hook-index"
     fi
     IFS= read -r -d '' hook_index < "$tmp/hook-index"
+fi
+# With only GIT_DIR set, --show-toplevel names the current directory.
+# Capture an explicit worktree once for discovery and index ownership.
+if [[ -n ${GIT_WORK_TREE:-} && ( $# -eq 0 || -n $hook_git_dir ) ]]; then
+    git rev-parse --show-toplevel | resolve_git_path > "$tmp/hook-root"
+    IFS= read -r -d '' hook_root < "$tmp/hook-root"
 fi
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 
@@ -86,38 +86,43 @@ if [[ -n $hook_index && -z $index_git_dir && -z $hook_git_dir ]]; then
     exit 1
 fi
 
+root=
 selected_root=
 select_index() {
-    local git_dir
+    local git_dir index
     if [[ $selected_root == "$1" ]]; then
         return
     fi
     selected_root=$1
     unset GIT_INDEX_FILE
+    git -C "$1" rev-parse --absolute-git-dir | resolve_git_path > "$tmp/git-dir"
+    IFS= read -r -d '' git_dir < "$tmp/git-dir"
     if [[ -n $hook_index ]]; then
-        git -C "$1" rev-parse --absolute-git-dir | resolve_git_path > "$tmp/git-dir"
-        IFS= read -r -d '' git_dir < "$tmp/git-dir"
         # An index outside every Git directory belongs to the Git directory that
         # GIT_DIR names or, without GIT_DIR, to that of the current directory.
         # Its paths start at GIT_WORK_TREE, so a different root cannot use it.
         if [[ ${index_git_dir:-$hook_git_dir} == "$git_dir" &&
             ( -n $index_git_dir || ${hook_root:-$1} == "$1" ) ]]; then
-            # Git treats a missing index as an empty listing.
-            if [[ ! -f $hook_index ]]; then
-                echo "check-osv-config: missing index file $hook_index" >&2
-                exit 1
-            fi
             export GIT_INDEX_FILE=$hook_index
         else
             echo "check-osv-config: GIT_INDEX_FILE $hook_index is not in the git directory of $1;" \
                 "using its default index" >&2
         fi
     fi
+    # Git treats a missing index as an empty listing, even after fallback.
+    index=${GIT_INDEX_FILE:-$git_dir/index}
+    if [[ ! -f $index ]]; then
+        echo "check-osv-config: missing index file $index" >&2
+        exit 1
+    fi
 }
 
 if [[ $# -eq 0 ]]; then
-    git rev-parse --show-toplevel | resolve_git_path > "$tmp/root"
-    IFS= read -r -d '' root < "$tmp/root"
+    root=$hook_root
+    if [[ -z $root ]]; then
+        git rev-parse --show-toplevel | resolve_git_path > "$tmp/root"
+        IFS= read -r -d '' root < "$tmp/root"
+    fi
     cd "$root"
     select_index "$root"
     git ls-files -z -- osv-scanner.toml '**/osv-scanner.toml' > "$tmp/configs"
@@ -133,6 +138,10 @@ fi
 "$python" "$checker" --roots -- "$@" > "$tmp/roots"
 args=("$checker")
 while IFS= read -r -d '' worktree; do
+    if [[ -n $root && $worktree != "$root" ]]; then
+        echo "check-osv-config: discovered config resolves to $worktree outside the repository being checked ($root)" >&2
+        exit 1
+    fi
     select_index "$worktree"
     listing=$tmp/index-${#args[@]}
     if ! git -C "$worktree" ls-files -z > "$listing"; then

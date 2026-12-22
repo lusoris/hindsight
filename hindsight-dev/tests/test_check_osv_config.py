@@ -103,6 +103,7 @@ def test_evidence_cannot_borrow_another_roots_tracked_file(repo: Path) -> None:
     """A second root has the same file on disk but no matching index entry."""
     other = repo.parent / "other repo"
     subprocess.run(["git", "init", "-q", other], check=True)
+    subprocess.run(["git", "-C", other, "read-tree", "--empty"], check=True)
     (other / "source.py").touch()
     entry = ("GHSA-a", "Evidence: source.py. Trigger: a fix.")
     first = _exceptions(repo, entry)
@@ -419,6 +420,7 @@ def test_evidence_after_changing_worktrees_with_a_foreign_index(
         source = repo
         destination = repo.parent / "other"
         subprocess.run(["git", "init", "-q", destination], check=True)
+        subprocess.run(["git", "-C", destination, "read-tree", "--empty"], check=True)
     else:
         linked = _committed_worktree(repo, linked=True)
         source, destination = (repo, linked) if origin == "main-to-linked" else (linked, repo)
@@ -450,6 +452,7 @@ def test_external_hook_index_follows_the_git_directory(
     if origin == "other-repo":
         target = repo.parent / "other"
         subprocess.run(["git", "init", "-q", target], check=True)
+        subprocess.run(["git", "-C", target, "read-tree", "--empty"], check=True)
     (target / "only-here.py").touch()
     if origin == "subdirectory":
         # Staged in the default index only, so falling back to it would pass.
@@ -506,6 +509,85 @@ def test_external_hook_index_without_an_owner_fails_closed(repo: Path, monkeypat
     assert run.returncode != 0, run.stdout
     assert "cannot determine" in run.stderr and str(external) in run.stderr
     assert "using its default index" not in run.stderr
+
+
+def _run_discovery() -> subprocess.CompletedProcess[str]:
+    """Run offline with the caller's working directory and hook variables."""
+    env = {k: v for k, v in os.environ.items() if k != "CHECK_OSV_API"}
+    return subprocess.run(["bash", REPO_ROOT / "scripts/check-osv-config.sh"], env=env, capture_output=True, text=True)
+
+
+@pytest.mark.parametrize("alternate", [False, True], ids=["default", "alternate"])
+def test_discovery_from_outside_worktree(repo: Path, monkeypatch: pytest.MonkeyPatch, alternate: bool) -> None:
+    """Use the explicit worktree once, even when the hook also supplies an index."""
+    repo = repo.replace(repo.parent / "worktree\n")
+    monkeypatch.setenv("GIT_DIR", str(repo / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(repo))
+    if alternate:
+        monkeypatch.setenv("GIT_INDEX_FILE", str(repo.parent / "alternate-index"))
+    _exceptions(repo)
+    subprocess.run(["git", "add", "osv-scanner.toml"], check=True)
+    monkeypatch.setenv("GIT_TRACE", "1")
+    run = _run_discovery()
+    assert run.returncode == 0, run.stderr
+    assert "1 files, 0 errors" in run.stdout
+    assert run.stderr.count("git rev-parse --show-toplevel") == 1
+
+
+def test_discovery_with_only_git_dir_from_subdirectory(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """GIT_DIR alone must not make the hook's subdirectory the discovery root."""
+    _exceptions(repo)
+    subprocess.run(["git", "-C", repo, "add", "osv-scanner.toml"], check=True)
+    monkeypatch.chdir(repo / "nested")
+    monkeypatch.setenv("GIT_DIR", str(repo / ".git"))
+    run = _run_discovery()
+    assert run.returncode == 0, run.stderr
+    assert "1 files, 0 errors" in run.stdout
+
+
+@pytest.mark.parametrize("mode", ["discovery", "files", "fallback"])
+def test_missing_default_index_fails_closed(repo: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    """Check the selected worktree's own index, including after rejecting a foreign one."""
+    root = _committed_worktree(repo, linked=mode == "fallback")
+    monkeypatch.chdir(root)
+    path = _exceptions(root)
+    index = _hook_git_dir().resolve() / "index"
+    index.unlink()
+    if mode == "fallback":
+        monkeypatch.setenv("GIT_INDEX_FILE", str(repo / ".git/index"))
+    run = _run_discovery() if mode == "discovery" else _run_files(path)
+    assert run.returncode == 1, run.stdout
+    assert f"missing index file {index}" in run.stderr
+    assert ("using its default index" in run.stderr) == (mode == "fallback")
+
+
+def test_empty_default_index_is_valid(repo: Path) -> None:
+    """A real index with no entries suffices for a config with no evidence."""
+    subprocess.run(["git", "-C", repo, "read-tree", "--empty"], check=True)
+    run = _run_files(_exceptions(repo))
+    assert run.returncode == 0, run.stderr
+
+
+@pytest.mark.parametrize("foreign", [False, True], ids=["same-root", "other-root"])
+def test_discovered_config_symlink_stays_in_repository(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, foreign: bool
+) -> None:
+    """Only explicit file arguments can select a config in a different repository."""
+    target = _committed_worktree(repo, linked=foreign)
+    link = repo / "osv-scanner.toml"
+    link.symlink_to(_exceptions(target / "nested", ("GHSA-a", "Evidence: source.py. Trigger: a fix.")))
+    (repo / "uv.lock").touch()
+    monkeypatch.chdir(repo)
+    subprocess.run(["git", "add", link], check=True)
+    explicit = _run_files(link)
+    assert explicit.returncode == 0, explicit.stderr
+    run = _run_discovery()
+    if foreign:
+        assert run.returncode == 1, run.stdout
+        assert str(target) in run.stderr and str(repo) in run.stderr
+    else:
+        assert run.returncode == 0, run.stderr
+        assert "1 files, 0 errors" in run.stdout
 
 
 def test_discovery_ignores_a_foreign_index(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
