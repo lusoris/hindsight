@@ -14,6 +14,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import time
 import uuid
 from codecs import BOM_UTF8
 from collections.abc import Iterator
@@ -283,8 +284,8 @@ def _pin_profile_database(manager: Any, config: dict[str, str], profile: str) ->
     return {**config, _EMBED_DATABASE_URL: own}
 
 
-def _replace_profile_bytes(target: Path, content: bytes, mode: int = 0o600) -> None:
-    """Publish a complete file in one rename, removing the staged file on any failure."""
+def _replace_profile_bytes(target: Path, content: bytes, mode: int = 0o600, *, expected: bytes | None = None) -> bool:
+    """Publish a complete file in one rename, returning False if an editor changed the snapshot."""
     with contextlib.ExitStack() as cleanup:
         with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as tmp:
             cleanup.callback(Path(tmp.name).unlink, missing_ok=True)
@@ -292,7 +293,15 @@ def _replace_profile_bytes(target: Path, content: bytes, mode: int = 0o600) -> N
             tmp.flush()
             os.chmod(tmp.name, mode)
             os.fsync(tmp.fileno())
+        # Editors take no lock, so the window between the last check and the write cannot be closed.
+        if expected is not None and target.read_bytes() != expected:
+            return False
         os.replace(tmp.name, target)
+        return True
+
+
+class _IncompleteProfileWrite(OSError):
+    """An in-place write failed and rollback could not verify the original contents."""
 
 
 def _rollback_profile_write(target: Path, previous: bytes) -> None:
@@ -304,40 +313,67 @@ def _rollback_profile_write(target: Path, previous: bytes) -> None:
     with contextlib.suppress(OSError):
         if target.read_bytes() == previous:
             return
-    logger.warning("Could not restore the previous contents of %s", target)
+    logger.error("Hindsight profile file %s may be incomplete after a failed rollback. Check the file.", target)
+    raise _IncompleteProfileWrite(target)
 
 
-def _write_link_target(target: Path, content: bytes) -> None:
-    """Keep the managed file's mode, falling back to an in-place write in a read-only directory."""
+def _write_link_target(target: Path, content: bytes, *, expected: bytes | None = None) -> bool:
+    """Preserve mode even on an in-place write. Return False if the source changed before publication."""
     try:
         mode = stat.S_IMODE(target.stat().st_mode)
     except FileNotFoundError:
         # A dangling link has no file to update in place.
-        _replace_profile_bytes(target, content)
-        return
+        if expected is not None:
+            raise
+        return _replace_profile_bytes(target, content)
     try:
-        _replace_profile_bytes(target, content, mode)
+        return _replace_profile_bytes(target, content, mode, expected=expected)
     except OSError:
         previous = target.read_bytes()
+        if expected is not None and previous != expected:
+            return False
         try:
             if target.write_bytes(content) != len(content):
                 raise OSError("Incomplete profile write")
+            return True
         except OSError:
             _rollback_profile_write(target, previous)
             raise
 
 
-def _restore_profile_link(path: Path, link: str, target: Path, content: bytes) -> None:
-    """Publish the registered bytes at the target before swapping the original link back into place."""
-    with contextlib.ExitStack() as cleanup:
-        pending_link = path.with_name(f".{uuid.uuid4().hex}.tmp")
-        pending_link.symlink_to(link)
-        cleanup.callback(pending_link.unlink, missing_ok=True)
-        try:
-            _write_link_target(target, content)
-        except OSError:
-            logger.warning("Hindsight profile %s: registered settings were not saved to %s", path, target)
-        os.replace(pending_link, path)
+def _restore_profile_link(path: Path, link: str, target: Path, content: bytes, registered: bytes) -> bool:
+    """Publish the target before swapping the link back. Return False to recompute after an editor save."""
+    try:
+        with contextlib.ExitStack() as cleanup:
+            pending_link = path.with_name(f".{uuid.uuid4().hex}.tmp")
+            pending_link.symlink_to(link)
+            cleanup.callback(pending_link.unlink, missing_ok=True)
+            if path.read_bytes() != registered:
+                return False
+            try:
+                _write_link_target(target, content)
+            except _IncompleteProfileWrite:
+                pass  # Rollback already reported the damaged file.
+            except OSError:
+                logger.warning("Hindsight profile %s: registered settings were not saved to %s", path, target)
+            for attempt in range(4):
+                if path.read_bytes() != registered:
+                    return False
+                try:
+                    os.replace(pending_link, path)
+                    break
+                except PermissionError:
+                    if attempt == 3:
+                        raise
+                    time.sleep(0.05)  # Windows can refuse the swap while another process has the file open.
+    except OSError:
+        logger.warning(
+            "Hindsight profile %s is a plain file. The link was not restored (%s) and later edits to the target "
+            "no longer reach the profile.",
+            path,
+            link,
+        )
+    return True
 
 
 def _restore_profile_quotes(content: bytes, quoted: dict[str, tuple[str, str]]) -> bytes:
@@ -357,9 +393,13 @@ def _strip_profile_bom(profile: str) -> None:
     path = _embedded_profile_env_path({"profile": profile})
     if not path.exists():
         return
-    content = path.read_bytes()
-    if content.startswith(BOM_UTF8):
-        _write_link_target(path.resolve(), content.removeprefix(BOM_UTF8))
+    for _ in range(3):
+        content = path.read_bytes()
+        if not content.startswith(BOM_UTF8):
+            return
+        if _write_link_target(path.resolve(), content.removeprefix(BOM_UTF8), expected=content):
+            return
+    raise OSError(f"Hindsight profile env {path} kept changing during BOM removal")
 
 
 @contextlib.contextmanager
@@ -394,12 +434,16 @@ def _preserve_profile_env(profile: str) -> Iterator[None]:
     finally:
         try:
             if (link is not None or quoted) and not path.is_symlink():
-                registered = path.read_bytes()
-                content = _restore_profile_quotes(registered, quoted) if quoted else registered
-                if link is not None:
-                    _restore_profile_link(path, link, target, content)
-                elif content != registered:
-                    _replace_profile_bytes(path, content)
+                for _ in range(3):
+                    registered = path.read_bytes()
+                    content = _restore_profile_quotes(registered, quoted) if quoted else registered
+                    if link is not None:
+                        if _restore_profile_link(path, link, target, content, registered):
+                            break
+                    elif content == registered or _replace_profile_bytes(path, content, expected=registered):
+                        break
+                else:
+                    logger.warning("Hindsight profile env %s kept changing during restoration", path)
         except (OSError, UnicodeError):
             logger.warning("Could not restore Hindsight profile env %s (target %s)", path, target)
 
@@ -426,10 +470,9 @@ def _start_daemon(config: dict[str, str], profile: str) -> str:
         _strip_profile_bom(profile)
         config = _pin_profile_database(manager, config, profile)
     except OSError:
-        # The profile env cannot be read (say, mode 000), so whether to pin is unknown, or its BOM cannot be
-        # removed, so the daemon would miss a database chosen on the first line. A daemon that answers is
-        # reused, as it was before the pin existed; one is never launched unpinned, so with none running the
-        # error stands.
+        # A running daemon can be reused if the BOM could not be removed but the file is readable.
+        # In hindsight-embed 1.3.1 is_running calls get_url, which reads the same file and can raise.
+        # Never launch a daemon when the database choice is uncertain.
         if manager.is_running(profile):
             return manager.get_url(profile)
         raise
