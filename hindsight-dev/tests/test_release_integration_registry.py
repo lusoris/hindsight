@@ -12,10 +12,14 @@ construction nobody writes a test for the one they forgot. So assert over the wh
 
 import re
 from pathlib import Path
+from typing import Any
+
+import yaml
 
 from hindsight_dev.generate_changelog import INTEGRATIONS
 
 RELEASE_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "release-integration.sh"
+WORKFLOWS = RELEASE_SCRIPT.parent.parent / ".github" / "workflows"
 
 
 def _bash_valid_integrations() -> set[str]:
@@ -49,3 +53,27 @@ def test_every_releasable_integration_has_a_directory():
     root = RELEASE_SCRIPT.parent.parent / "hindsight-integrations"
     missing = sorted(name for name in _bash_valid_integrations() if not (root / name).is_dir())
     assert not missing, f"listed as releasable but no integration directory exists: {missing}"
+
+
+def _node_majors(job: dict[str, Any]) -> list[int]:
+    """The Node majors a workflow job sets up with a literal version."""
+    versions = [str(step.get("with", {}).get("node-version", "")) for step in job["steps"]]
+    return [int(version.split(".")[0]) for version in versions if version[:1].isdigit()]
+
+
+def test_release_builds_on_a_node_every_integration_accepts():
+    """One release job installs and builds every TypeScript integration. If an integration's CI job needs a newer
+    Node, its pull requests pass and its release fails, after the version tag is already pushed."""
+    release = yaml.safe_load((WORKFLOWS / "release-integration.yml").read_text())
+    release_node = [major for job in release["jobs"].values() for major in _node_majors(job)]
+    assert len(release_node) == 1, release_node
+
+    jobs = yaml.safe_load((WORKFLOWS / "test.yml").read_text())["jobs"]
+    ci_node = {
+        name: max(majors)
+        for name, job in jobs.items()
+        if re.fullmatch(r"(test|build)-.*-integration", name) and (majors := _node_majors(job))
+    }
+    assert "test-n8n-integration" in ci_node
+    newer = {name: major for name, major in ci_node.items() if major > release_node[0]}
+    assert not newer, f"release-integration.yml builds on Node {release_node[0]}, but these jobs need: {newer}"
