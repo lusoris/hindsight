@@ -122,6 +122,11 @@ describe("nextCronRun", () => {
     "0 3 * * 1,5-7 0",
     // The server accepts a year, cron-parser does not.
     "0 3 * * * 0 2027",
+    // Upper case turns the dotless i and the long s into I and S.
+    "0 3 * * fr\u0131",
+    "0 3 * * \u017fun",
+    // JavaScript reads this mark as a space, the server does not.
+    "0\uFEFF3 * * *",
     "0 0 31 2 1",
     "0 0 31 4,6 1",
   ])("returns null for %j", (expr) => {
@@ -168,6 +173,11 @@ describe("nextCronRun", () => {
     ["*/15 * * * *", "Every 15 minutes"],
     ["0 9-17 * * 1-5", "Every hour, between 09:00 AM and 05:00 PM, Monday through Friday"],
     ["0-30/10 3 * * *", "At 0, 10, 20, and 30 minutes past the hour, at 03:00 AM"],
+    ["0,25,50 * * * *", "At 0, 25, and 50 minutes past the hour"],
+    ["0 */9 * * *", "At 12:00 AM, 09:00 AM and 06:00 PM"],
+    ["0 3 * */5 *", "At 03:00 AM, only in January, June, and November"],
+    ["0 */6 * * *", "On the hour, every 6 hours"],
+    ["0 3 */10 * *", "At 03:00 AM, on day 1, 11, 21, and 31 of the month"],
     ["0 3 * 1,7 *", "At 03:00 AM, only in January and July"],
     ["0 3 * * 1#02", "At 03:00 AM, on the second Monday of the month"],
   ])("describes %j the way the server runs it", (expr, description) => {

@@ -66,6 +66,8 @@ function addValues(part: string, index: number, values: Set<number>): void {
 /** Split into five or six fields, minute first, in upper case: cronstrue does not read `l`. */
 function splitFields(cron: string): string[] {
   const expr = cron.trim();
+  // Upper case turns letters such as `ı` into the ASCII ones of a name.
+  if (/[^\p{ASCII}\s]|\uFEFF/u.test(expr)) return invalid();
   const fields = (ALIASES.get(expr.toLowerCase()) ?? expr).toUpperCase().split(/\s+/);
   // croniter also takes a year as a seventh field. cron-parser has none.
   return fields.length === 5 || fields.length === 6 ? fields : invalid();
@@ -122,9 +124,10 @@ function shorten(field: string, index: number): string {
   const { min, max } = FIELDS[index];
   const values = parts.map(Number);
   const step = values[1] - values[0];
+  // "Every 25 minutes" would be wrong for 0,25,50: the hour ends 10 minutes later.
   const isStep =
     values.length > 2 &&
-    index !== DAY_OF_WEEK &&
+    (max - min + 1) % step === 0 &&
     values[values.length - 1] + step > max &&
     values.every((value, i) => value === min + i * step);
   if (isStep) return `*/${step}`;
