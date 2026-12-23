@@ -110,6 +110,8 @@ This configures git to use the hooks in `.githooks/`, which run all scripts in `
 - **Python**: `ruff check --fix`, `ruff format`, `ty check`
 - **TypeScript**: `eslint --fix`, `prettier`
 
+The pre-push hook runs `praetorctl docstrings check` when [praetorctl](https://github.com/tekmora/praetor) is installed. It refuses a push when fewer than 80% of the touched functions have a docstring, the limit CodeRabbit applies on the pull request. Some pushes are not checked, such as tags and new merges of upstream commits. They go through, and the hook says why. It can also ask you to run `git fetch origin` first.
+
 #### Manual linting and formatting
 
 ```bash
