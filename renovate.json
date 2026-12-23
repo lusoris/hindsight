@@ -9,14 +9,15 @@
   "forkProcessing": "enabled",
   "packageRules": [
     {
-      "description": "pacote 21 and 22 declare tar ^7.4.3 and throw on tar 8, but the tar override in these two packages forces whatever it names onto pacote. The open advisories are excepted in the osv-scanner.toml next to each lock. Remove this rule and those entries once a pacote release accepts tar 8; lockfile-tar.test fails on a tar that pacote cannot use.",
+      "description": "pacote 21 and 22 declare tar ^7.4.3 and throw on tar 8, but the tar override in these two packages forces whatever it names onto pacote. The major update is disabled and not limited with allowedVersions, because Renovate replaces that limit in a security update. The open advisories are excepted in the osv-scanner.toml next to each lock. Remove this rule and those entries once a pacote release accepts tar 8; lockfile-tar.test fails on a tar that pacote cannot use.",
       "matchManagers": ["npm"],
       "matchFileNames": [
         "hindsight-integrations/coding-agents/package.json",
         "hindsight-integrations/zapier/package.json"
       ],
       "matchPackageNames": ["tar"],
-      "allowedVersions": "<8.0.0"
+      "matchUpdateTypes": ["major"],
+      "enabled": false
     }
   ]
 }
