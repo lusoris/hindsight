@@ -36,6 +36,7 @@ from utils import read_json_or_empty
 
 from .embedded import (
     _RETRIABLE_CONNECTION_MARKERS,
+    _TENANT_API_KEY,
     _build_embedded_profile_env,
     _check_local_runtime,
     _daemon_is_running,
@@ -915,12 +916,17 @@ class HindsightMemoryProvider(MemoryProvider):
             profile,
             daemon_config.get("HINDSIGHT_API_LLM_PROVIDER", ""),
         )
+        # A daemon running ApiKeyTenantExtension rejects every keyless call with 401 (#5023). Its key lives in the
+        # profile env. Read it once and hand it to the daemon too, so that an edit during the start cannot leave
+        # the two with different keys.
+        tenant_key = _load_simple_env(_embedded_profile_env_path(cfg)).get(_TENANT_API_KEY)
+        if tenant_key:
+            daemon_config[_TENANT_API_KEY] = tenant_key
         self._announce_slow_first_start(profile)
         self._embedded_url = _start_daemon(daemon_config, profile)
         logger.info("Connected to embedded Hindsight daemon at %s", self._embedded_url)
-        # A daemon running ApiKeyTenantExtension rejects every keyless call with 401 (#5023). Its key
-        # lives in the profile env the daemon boots from; a configured apiKey is the fallback.
-        api_key = _load_simple_env(_embedded_profile_env_path(cfg)).get("HINDSIGHT_API_TENANT_API_KEY") or self._api_key
+        # A key first saved during the start reaches the daemon from the file. A configured apiKey is the fallback.
+        api_key = tenant_key or _load_simple_env(_embedded_profile_env_path(cfg)).get(_TENANT_API_KEY) or self._api_key
         return Hindsight(base_url=self._embedded_url, api_key=api_key or None)
 
     def _new_cloud_client(self):

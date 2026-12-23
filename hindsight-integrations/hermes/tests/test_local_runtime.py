@@ -22,6 +22,8 @@ import pytest
 from hindsight_hermes import embedded
 
 if TYPE_CHECKING:
+    from hindsight_hermes import HindsightMemoryProvider
+
     from hindsight_embed import DaemonEmbedManager
 
 
@@ -523,6 +525,30 @@ def test_a_port_behind_a_byte_order_mark_is_used(registering_manager: DaemonEmbe
         assert path.read_text(encoding="utf-8") == "\ufeffHINDSIGHT_API_PORT=9100\nHINDSIGHT_API_PORT=9100\n"
 
 
+@pytest.mark.parametrize("key", ["HINDSIGHT_EMBED_API_VERSION", "HINDSIGHT_EMBED_CP_VERSION"])
+def test_a_version_behind_a_byte_order_mark_is_used(
+    monkeypatch: pytest.MonkeyPatch, registering_manager: DaemonEmbedManager, key: str
+) -> None:
+    """The version of the API and UI commands comes from the file alone as well."""
+    monkeypatch.delenv(key, raising=False)
+    path = _profile_env(f"\ufeff{key}=9.8.7\nHINDSIGHT_API_PORT=9100\n")
+    for _ in range(2):
+        embedded._start_daemon(_REGISTER_CONFIG, "hermes")
+        assert registering_manager._component_version("hermes", key) == "9.8.7"
+        assert path.read_text(encoding="utf-8") == f"\ufeff{key}=9.8.7\nHINDSIGHT_API_PORT=9100\n{key}=9.8.7\n"
+
+
+@pytest.mark.parametrize("port", ["", "auto"])
+def test_an_unusable_saved_port_is_replaced(registering_manager: DaemonEmbedManager, port: str) -> None:
+    """hindsight-embed ignores such a port and allocates one, which the next start must find."""
+    path = _profile_env(f"HINDSIGHT_API_PORT={port}\n")
+    url = embedded._start_daemon(_REGISTER_CONFIG, "hermes")
+    saved = path.read_text(encoding="utf-8")
+    assert saved == f"HINDSIGHT_API_PORT={port}\nHINDSIGHT_API_PORT={url.rsplit(':', 1)[-1]}\n"
+    assert embedded._start_daemon(_REGISTER_CONFIG, "hermes") == url
+    assert path.read_text(encoding="utf-8") == saved
+
+
 def test_an_embed_that_registers_differently_is_reported(
     monkeypatch: pytest.MonkeyPatch, registering_manager: DaemonEmbedManager, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -533,14 +559,11 @@ def test_an_embed_that_registers_differently_is_reported(
     assert "did not register profile" in caplog.text
 
 
-def test_the_client_gets_the_quoted_tenant_key_after_registration(
-    monkeypatch: pytest.MonkeyPatch, registering_manager: DaemonEmbedManager
-) -> None:
-    """The daemon checks the decoded key, so the client must send the same one after every registration."""
+@pytest.fixture
+def client_keys(monkeypatch: pytest.MonkeyPatch) -> list[str | None]:
+    """Record the key of every client that is built."""
     import hindsight_client
-    import hindsight_hermes
 
-    _profile_env("""HINDSIGHT_API_TENANT_API_KEY='"t"'\nHINDSIGHT_API_PORT=9100\n""")
     keys: list[str | None] = []
 
     def record_client(base_url: str, api_key: str | None) -> None:
@@ -548,13 +571,61 @@ def test_the_client_gets_the_quoted_tenant_key_after_registration(
         keys.append(api_key)
 
     monkeypatch.setattr(hindsight_client, "Hindsight", record_client)
+    return keys
+
+
+def _embedded_provider(monkeypatch: pytest.MonkeyPatch) -> HindsightMemoryProvider:
+    """Build a provider that can start its client without a real runtime."""
+    import hindsight_hermes
+
     monkeypatch.setattr(hindsight_hermes, "_check_local_runtime", lambda: embedded.LocalRuntimeStatus(available=True))
     instance = hindsight_hermes.HindsightMemoryProvider()
     instance._config = dict(_CFG)
     monkeypatch.setattr(instance, "_announce_slow_first_start", lambda profile: None)
+    return instance
+
+
+def test_the_client_gets_the_quoted_tenant_key_after_registration(
+    monkeypatch: pytest.MonkeyPatch, registering_manager: DaemonEmbedManager, client_keys: list[str | None]
+) -> None:
+    """The daemon checks the decoded key, so the client must send the same one after every registration."""
+    _profile_env("""HINDSIGHT_API_TENANT_API_KEY='"t"'\nHINDSIGHT_API_PORT=9100\n""")
+    instance = _embedded_provider(monkeypatch)
     for _ in range(2):
         instance._new_embedded_client()
-    assert keys == ['"t"', '"t"']
+    assert client_keys == ['"t"', '"t"']
+
+
+@pytest.mark.parametrize("before", ["old", None])
+@pytest.mark.parametrize("while_launching", [False, True])
+def test_a_tenant_key_saved_during_the_start_does_not_split_client_and_daemon(
+    monkeypatch: pytest.MonkeyPatch,
+    registering_manager: DaemonEmbedManager,
+    client_keys: list[str | None],
+    before: str | None,
+    while_launching: bool,
+) -> None:
+    """Whichever key the daemon ends up with, the client sends that one."""
+    key = "HINDSIGHT_API_TENANT_API_KEY"
+    path = _profile_env("HINDSIGHT_API_PORT=9100\n" + (f"{key}={before}\n" if before else ""))
+    daemon_keys: list[str] = []
+
+    def save_new_key() -> None:
+        path.write_text(f"HINDSIGHT_API_PORT=9100\n{key}=new\n", encoding="utf-8")
+
+    def launch(config: dict[str, str], profile: str) -> bool:
+        """Merge the file with the config as _start_daemon_locked does."""
+        if while_launching:
+            save_new_key()
+        daemon_keys.append({**registering_manager._profile_manager.load_profile_config(profile), **config}[key])
+        return True
+
+    monkeypatch.setattr(registering_manager, "ensure_running", launch)
+    instance = _embedded_provider(monkeypatch)
+    if not while_launching:
+        monkeypatch.setattr(instance, "_announce_slow_first_start", lambda profile: save_new_key())
+    instance._new_embedded_client()
+    assert client_keys == daemon_keys == [before or "new"]
 
 
 def _profile_with_database(tmp_path: Path, env_text: str, *, has_database: bool = True) -> Path:

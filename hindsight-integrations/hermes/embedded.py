@@ -37,6 +37,14 @@ _PORT_HEALTH_GRACE_ENV = "HINDSIGHT_EMBED_PORT_HEALTH_GRACE_TIMEOUT"
 _EMBED_DATABASE_URL = "HINDSIGHT_EMBED_API_DATABASE_URL"
 _API_DATABASE_URL = "HINDSIGHT_API_DATABASE_URL"
 _API_PORT = "HINDSIGHT_API_PORT"
+_TENANT_API_KEY = "HINDSIGHT_API_TENANT_API_KEY"
+# hindsight-embed takes these from the profile env alone, never from the config of a start.
+_FILE_ONLY_KEYS = (
+    _API_PORT,
+    "HINDSIGHT_EMBED_API_VERSION",
+    "HINDSIGHT_EMBED_CP_VERSION",
+    "HINDSIGHT_EMBED_CP_PORT",
+)
 
 # Stale embedded-daemon connection markers (client recreated, operation retried once).
 _RETRIABLE_CONNECTION_MARKERS = (
@@ -294,19 +302,36 @@ def _pin_profile_database(
     return {**config, _EMBED_DATABASE_URL: own}
 
 
-def _save_profile_port(profile_env: Path, port: int | str) -> None:
-    """Append the API port to *profile_env* when hindsight-embed finds none there.
+def _append_setting(profile_env: Path, key: str, value: str) -> None:
+    """Append one line to *profile_env*, where hindsight-embed uses the last value of a key.
 
     An append goes through a symlink and leaves the file's mode, its other lines and an editor's save alone.
     """
-    # Plain utf-8, as hindsight-embed reads it: a port behind a BOM is one it does not find.
-    if _API_PORT in _load_simple_env(profile_env, encoding="utf-8"):
-        return
     fd = os.open(profile_env, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(fd, "r+b") as fh:
         content = fh.read()
         separator = b"\n" if content and not content.endswith(b"\n") else b""
-        fh.write(separator + f"{_API_PORT}={port}\n".encode())
+        fh.write(separator + f"{key}={value}\n".encode())
+
+
+def _save_profile_port(profile_env: Path, port: int) -> None:
+    """Save the daemon's port unless hindsight-embed already finds a usable one in *profile_env*."""
+    try:
+        # Plain utf-8, as hindsight-embed reads it.
+        int(_load_simple_env(profile_env, encoding="utf-8").get(_API_PORT, ""))
+    except ValueError:
+        _append_setting(profile_env, _API_PORT, str(port))
+
+
+def _repeat_hidden_settings(profile_env: Path, saved: dict[str, str]) -> None:
+    """Repeat a file-only setting that a byte order mark hides from hindsight-embed, on a line it can read."""
+    visible = _load_simple_env(profile_env, encoding="utf-8")
+    for key in _FILE_ONLY_KEYS:
+        if saved.get(key) and key not in visible:
+            try:
+                _append_setting(profile_env, key, saved[key])
+            except OSError as exc:
+                logger.warning("%s in %s is hidden by a byte order mark: %s", key, profile_env, exc)
 
 
 def _take_over_registration(manager: Any, profile_env: Path) -> list[int]:
@@ -369,14 +394,11 @@ def _start_daemon(config: dict[str, str], profile: str) -> str:
     # An unreadable profile env (say, mode 000) raises here: whether to pin is unknown then, and the manager's own
     # is_running reads the same file, so a running daemon could not be found either.
     saved = _load_simple_env(profile_env)
-    if port := saved.pop(_API_PORT, None):
-        try:
-            _save_profile_port(profile_env, port)
-        except OSError as exc:
-            logger.warning("Port %s in %s is hidden by a byte order mark: %s", port, profile_env, exc)
+    _repeat_hidden_settings(profile_env, saved)
     # Hand the saved settings over as well: hindsight-embed reads the file as plain UTF-8, so a BOM hides the first
     # one from it. It merges config over the file, so this changes nothing otherwise. Not the port, which it takes
     # from the file alone.
+    saved.pop(_API_PORT, None)
     config = {**{key: value for key, value in saved.items() if key.startswith("HINDSIGHT_")}, **config}
     config = _pin_profile_database(manager, config, profile, saved)
     ports: list[int] = []
