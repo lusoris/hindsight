@@ -222,6 +222,7 @@ def _record_checked_refs(tmp_path: Path) -> Path:
         ("already pushed", 0),
         ("already pushed, then main merged", 1),
         ("no upstream remote", 0),
+        ("upstream never fetched", 0),
     ],
 )
 def test_only_new_upstream_commits_skip_the_check(tmp_path: Path, case: str, skips: int) -> None:
@@ -246,6 +247,8 @@ def test_only_new_upstream_commits_skip_the_check(tmp_path: Path, case: str, ski
         _git(clone, env, "push", "--quiet", "--no-verify", "origin", "landed:main")
         _git(clone, env, "checkout", "--quiet", "topic")
         _git(clone, env, "merge", "--quiet", "--no-edit", "landed")
+    if case == "upstream never fetched":
+        _git(clone, env, "update-ref", "-d", "refs/remotes/upstream/main")
     if case == "no upstream remote":
         # Removing the remote with git would also delete its tracking branch.
         _git(clone, env, "config", "--remove-section", "remote.upstream")
@@ -257,8 +260,8 @@ def test_only_new_upstream_commits_skip_the_check(tmp_path: Path, case: str, ski
     assert (_git(clone, env, "ls-remote", "origin", "topic").stdout.split("\t")[0] == head) == skips
 
 
-# The real tool is the second case where it is installed.
-@pytest.mark.parametrize("tool", ["stub", "real"] if shutil.which("praetorctl") else ["stub"])
+# The real tool runs where it is installed, once without and once with an undocumented function of the branch.
+@pytest.mark.parametrize("tool", ["stub", *(["real", "real, own function"] if shutil.which("praetorctl") else [])])
 def test_merging_main_into_a_pushed_branch_does_not_count_what_main_has(tmp_path: Path, tool: str) -> None:
     """Upstream functions that landed on main neither skip the check nor count against the branch."""
     env = _push_env(tmp_path)
@@ -270,6 +273,11 @@ def test_merging_main_into_a_pushed_branch_does_not_count_what_main_has(tmp_path
     _git(clone, env, "push", "--quiet", "--no-verify", "origin", "landed:main")
     _git(clone, env, "checkout", "--quiet", "topic")
     _git(clone, env, "merge", "--quiet", "--no-edit", "landed")
+    own_function = tool == "real, own function"
+    if own_function:
+        (clone / "own.py").write_text("def _own() -> int:\n    return 1\n", encoding="utf-8")
+        _git(clone, env, "add", "own.py")
+        _git(clone, env, "commit", "--quiet", "-m", "Add own function")
     head = _git(clone, env, "rev-parse", "HEAD").stdout.strip()
     if tool == "stub":
         checked = _record_checked_refs(tmp_path)
@@ -280,7 +288,10 @@ def test_merging_main_into_a_pushed_branch_does_not_count_what_main_has(tmp_path
     assert found
     (tmp_path / "bin/praetorctl").symlink_to(found)
     result = _push(clone, env)
-    assert result.returncode == 0, result.stdout + result.stderr
+    output = result.stdout + result.stderr
+    assert result.returncode == own_function, output
+    assert ("_own" in output) == own_function
+    assert "_helper" not in output
     assert "NOT checked" not in result.stderr
 
 
@@ -335,7 +346,7 @@ def test_an_unreadable_main_is_named(tmp_path: Path) -> None:
 
 
 def test_a_tag_is_not_checked(tmp_path: Path) -> None:
-    """A tag push goes through, and a branch in the same push is still checked."""
+    """A tag push goes through with a notice, and a branch in the same push is still checked."""
     env = _push_env(tmp_path)
     clone = _make_push_clone(tmp_path, env)
     checked = _record_checked_refs(tmp_path)
@@ -343,10 +354,41 @@ def test_a_tag_is_not_checked(tmp_path: Path) -> None:
     _git(clone, env, "tag", "v1")
     result = _push(clone, env, "v1")
     assert result.returncode == 0, result.stderr
+    assert "NOT checked for refs/tags/v1: it is a tag" in result.stderr
     assert not checked.exists()
     _git(clone, env, "tag", "v2")
     assert _push(clone, env, "v2", "topic").returncode == 1
     assert checked.read_text(encoding="utf-8") == f"refs/heads/topic {head} refs/heads/topic {'0' * 40}\n"
+
+
+@pytest.mark.parametrize("branch", ["new", "already pushed"])
+def test_a_clone_without_main_is_named_and_not_checked(tmp_path: Path, branch: str) -> None:
+    """Without origin/main nothing is checked, whether or not the branch is on the remote already."""
+    env = _push_env(tmp_path)
+    clone = _make_push_clone(tmp_path, env)
+    checked = _record_checked_refs(tmp_path)
+    _add_upstream(clone, env)
+    if branch == "already pushed":
+        _git(clone, env, "push", "--quiet", "--no-verify", "origin", "topic")
+    _commit(clone, env, DOCUMENTED)
+    _git(clone, env, "remote", "set-head", "origin", "--delete")
+    _git(clone, env, "update-ref", "-d", "refs/remotes/origin/main")
+    result = _push(clone, env)
+    assert result.returncode == 0, result.stderr
+    assert "NOT checked: this clone has no origin/main" in result.stderr
+    assert "fatal" not in result.stderr
+    assert not checked.exists()
+
+
+def test_a_source_with_spaces_is_checked(tmp_path: Path) -> None:
+    """git passes the source as typed; the check gets it as one field."""
+    env = _push_env(tmp_path)
+    clone = _make_push_clone(tmp_path, env)
+    checked = _record_checked_refs(tmp_path)
+    head = _commit(clone, env, UNDOCUMENTED)
+    assert _push(clone, env, ":/Change module:refs/heads/topic").returncode == 1
+    fields = checked.read_text(encoding="utf-8").rstrip("\n").split(" ")
+    assert fields[1:] == [head, "refs/heads/topic", "0" * 40]
 
 
 def test_a_missing_tool_is_named_and_does_not_block(tmp_path: Path) -> None:

@@ -4,11 +4,19 @@
 # CodeRabbit warns on a pull request when fewer than 80% of the touched functions have a docstring, and that
 # warning blocks landing. praetorctl counts the same functions before the push. ruff cannot: its D rules skip
 # private functions and give no percentage.
+#
+# A push that is not checked goes through, and the output always says so.
 
 set -e
 
 if ! command -v praetorctl >/dev/null 2>&1; then
     echo "[hook] docstring coverage NOT checked: praetorctl is not installed; CodeRabbit checks it on the pull request" >&2
+    exit 0
+fi
+
+# Without it there is no common starting point for new branches, rewritten ones and merges of main.
+if ! git rev-parse --verify --quiet origin/main >/dev/null; then
+    echo "[hook] docstring coverage NOT checked: this clone has no origin/main" >&2
     exit 0
 fi
 
@@ -26,9 +34,15 @@ brings_in_upstream() {
 
 # git passes one line for each pushed ref on stdin.
 checked=""
-while read -r ref head remote_ref remote; do
-    # A tag names commits that were pushed with a branch, so there is nothing new to check.
-    [[ $remote_ref != refs/tags/* ]] || continue
+while IFS= read -r line; do
+    # The local side is what the user typed and may contain spaces (":/some message"); praetorctl refuses those.
+    [[ $line =~ ^(.*)\ ([^ ]+)\ ([^ ]+)\ ([^ ]+)$ ]]
+    ref=${BASH_REMATCH[1]// /_} head=${BASH_REMATCH[2]} remote_ref=${BASH_REMATCH[3]} remote=${BASH_REMATCH[4]}
+    # A tag can name old commits, whose functions are not this push's work.
+    if [[ $remote_ref == refs/tags/* ]]; then
+        echo "[hook] docstring coverage NOT checked for $remote_ref: it is a tag" >&2
+        continue
+    fi
     # Merging main into a pushed branch brings in functions that main already has. Measured from the pushed
     # commit they would count, so the check gets the id of a new branch and starts from origin/main.
     if fork=$(git merge-base origin/main "$head" 2>/dev/null) &&
