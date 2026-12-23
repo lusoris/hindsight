@@ -18,4 +18,4 @@ jobs:
     name: Workflow check
     permissions:
       contents: read
-    uses: plurano/horistes/.github/workflows/workflow-check.yml@dbaabecc82a35be5318cc52afd2955daef205f7e # main
+    uses: plurano/horistes/.github/workflows/workflow-check.yml@0377621ff10f889a93108fe0363ccd96f445ac8a # main
