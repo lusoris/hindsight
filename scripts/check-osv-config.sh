@@ -17,6 +17,9 @@
 #                                  same check from the base branch in CI)
 set -euo pipefail
 
+# A local "git replace" changes what Git shows here, not what a commit holds.
+export GIT_NO_REPLACE_OBJECTS=1
+
 scripts=$(cd "$(dirname "$0")" && pwd -P)
 checker=$scripts/check-osv-config.py
 
@@ -51,6 +54,7 @@ trap 'rm -rf "$tmp"' EXIT
 hook_index=
 hook_git_dir=
 hook_root=
+paired_git_dir=
 if [[ -n ${GIT_INDEX_FILE:-} ]]; then
     # An explicit GIT_DIR still identifies the owner outside GIT_WORK_TREE.
     if [[ -n ${GIT_DIR:-} || $(git rev-parse --is-inside-work-tree 2>/dev/null) == true ]]; then
@@ -69,6 +73,12 @@ fi
 if [[ -n ${GIT_WORK_TREE:-} && ( $# -eq 0 || -n $hook_git_dir ) ]]; then
     git rev-parse --show-toplevel | resolve_git_path > "$tmp/hook-root"
     IFS= read -r -d '' hook_root < "$tmp/hook-root"
+    # A caller that names both may pair a worktree with a Git directory that
+    # its files do not lead to, so discovery must not look for another one.
+    if [[ $# -eq 0 && -n ${GIT_DIR:-} ]]; then
+        git rev-parse --absolute-git-dir | resolve_git_path > "$tmp/paired-git-dir"
+        IFS= read -r -d '' paired_git_dir < "$tmp/paired-git-dir"
+    fi
 fi
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 
@@ -90,11 +100,14 @@ if [[ -n $hook_index && -z $index_git_dir && -z $hook_git_dir ]]; then
     exit 1
 fi
 
+# Set git_dir and index for a worktree.
 select_index() {
-    local git_dir
     unset GIT_INDEX_FILE
-    git -C "$1" rev-parse --absolute-git-dir | resolve_git_path > "$tmp/git-dir"
-    IFS= read -r -d '' git_dir < "$tmp/git-dir"
+    git_dir=$paired_git_dir
+    if [[ -z $git_dir ]]; then
+        git -C "$1" rev-parse --absolute-git-dir | resolve_git_path > "$tmp/git-dir"
+        IFS= read -r -d '' git_dir < "$tmp/git-dir"
+    fi
     if [[ -n $hook_index ]]; then
         # An index outside every Git directory belongs to the Git directory that
         # GIT_DIR names or, without GIT_DIR, to that of the current directory.
@@ -124,10 +137,10 @@ add_tree() {
     local tree listing=$tmp/tree-${#args[@]} blobs=$tmp/blobs-${#args[@]}
     select_index "$1"
     if ! cp -- "$index" "$tmp/index" ||
-        ! tree=$(GIT_INDEX_FILE=$tmp/index git -C "$1" write-tree) ||
-        ! git -C "$1" ls-tree -r -z --full-tree "$tree" > "$listing" ||
+        ! tree=$(GIT_INDEX_FILE=$tmp/index git --git-dir="$git_dir" write-tree) ||
+        ! git --git-dir="$git_dir" ls-tree -r -z --full-tree "$tree" > "$listing" ||
         ! "$python" "$checker" --needed-blobs "$listing" > "$tmp/ids" ||
-        ! git -C "$1" cat-file --batch < "$tmp/ids" > "$blobs"; then
+        ! git --git-dir="$git_dir" cat-file --batch < "$tmp/ids" > "$blobs"; then
         echo "check-osv-config: cannot list tracked Evidence: paths in $1" >&2
         exit 1
     fi

@@ -319,11 +319,10 @@ def test_staged_symlinks_resolve_as_in_a_checkout(repo: Path, target: str, valid
 
 def test_a_staged_symlink_with_an_empty_target_is_refused(repo: Path) -> None:
     """Git can hold such a link, but no checkout can create it."""
-    git = ["git", "-C", str(repo)]
     (repo / "empty").write_text("")
-    blob = subprocess.run([*git, "hash-object", "-w", "empty"], capture_output=True, text=True, check=True)
+    blob = subprocess.run(["git", "-C", repo, "hash-object", "-w", "empty"], capture_output=True, text=True, check=True)
     entry = f"120000,{blob.stdout.strip()},nested/link"
-    subprocess.run([*git, "update-index", "--add", "--cacheinfo", entry], check=True)
+    subprocess.run(["git", "-C", repo, "update-index", "--add", "--cacheinfo", entry], check=True)
     errors = _check_file(_exceptions(repo / "nested", ("GHSA-a", "Evidence: nested/link. Trigger: a fix.")))
     assert len(errors) == 1 and "'nested/link' does not resolve" in errors[0]
 
@@ -629,6 +628,21 @@ def test_discovery_checks_the_staged_config(repo: Path, monkeypatch: pytest.Monk
     assert f"1 files, {0 if staged_valid else 1} errors" in run.stdout
 
 
+def test_discovery_ignores_local_replacement_objects(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A replacement ref stays on this machine, so the refused text is what a clone would get."""
+    monkeypatch.chdir(repo)
+    blobs: list[str] = []
+    for reason in ("Evidence: source.py. Trigger: a fix.", "no evidence. Trigger: a fix."):
+        _exceptions(repo, ("GHSA-a", reason))
+        subprocess.run(["git", "add", "osv-scanner.toml", "uv.lock"], check=True)
+        blob = subprocess.run(["git", "rev-parse", ":osv-scanner.toml"], capture_output=True, text=True, check=True)
+        blobs.extend([blob.stdout.strip()])
+    subprocess.run(["git", "replace", blobs[1], blobs[0]], check=True)
+    run = _run_discovery()
+    assert run.returncode == 1, run.stdout
+    assert "1 files, 1 errors" in run.stdout
+
+
 def test_discovery_needs_a_staged_lockfile(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """An untracked lockfile beside the config would be missing from the commit."""
     monkeypatch.chdir(repo)
@@ -700,6 +714,31 @@ def test_discovery_from_outside_worktree(repo: Path, monkeypatch: pytest.MonkeyP
     assert run.returncode == 0, run.stderr
     assert "1 files, 0 errors" in run.stdout
     assert run.stderr.count("git rev-parse --show-toplevel") == 1
+
+
+@pytest.mark.parametrize("nearby", ["none", "other-repo"])
+@pytest.mark.parametrize("alternate", [False, True], ids=["default", "alternate"])
+def test_discovery_keeps_an_explicit_worktree_and_git_dir_pair(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, nearby: str, alternate: bool
+) -> None:
+    """The caller's pair decides, whether the worktree leads to no repository or to another one."""
+    git_dir = (repo / ".git").replace(repo.parent / "metadata")
+    if nearby == "other-repo":
+        # Its index holds no exception file, so checking it by mistake would find nothing to refuse.
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        subprocess.run(["git", "-C", repo, "add", "source.py"], check=True)
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("GIT_DIR", str(git_dir))
+    monkeypatch.setenv("GIT_WORK_TREE", str(repo))
+    if alternate:
+        monkeypatch.setenv("GIT_INDEX_FILE", str(repo.parent / "alternate-index"))
+    for name, code in (("source.py", 0), ("missing.py", 1)):
+        _exceptions(repo, ("GHSA-a", f"Evidence: {name}. Trigger: a fix."))
+        subprocess.run(["git", "add", "osv-scanner.toml", "uv.lock", "source.py"], check=True)
+        run = _run_discovery()
+        assert run.returncode == code, run.stdout + run.stderr
+        assert f"1 files, {code} errors" in run.stdout
+        assert "using its default index" not in run.stderr
 
 
 def test_discovery_with_only_git_dir_from_subdirectory(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:

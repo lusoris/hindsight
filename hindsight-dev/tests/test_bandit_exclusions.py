@@ -221,7 +221,9 @@ def _is_argv_list(node: ast.expr) -> bool:
     """A list literal, or list literals joined with +."""
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
         return _is_argv_list(node.left) and _is_argv_list(node.right)
-    return isinstance(node, ast.List)
+    # The program must be an element of its own: the Opengrep subprocess audit
+    # reports a list that starts with an unpacked variable as a dynamic command.
+    return isinstance(node, ast.List) and not (node.elts and isinstance(node.elts[0], ast.Starred))
 
 
 @dataclass(frozen=True)
@@ -463,6 +465,7 @@ def test_bandit_excluded_module_starts_processes_only_with_argv_lists(path: str)
         ('subprocess.run("git status", shell=True)', "subprocess.run requires exactly one argv list"),
         ('subprocess.run("git status", shell=True)', "subprocess.run keyword is not allowed"),
         ('subprocess.run(["git"], **kw)', "subprocess.run keyword is not allowed"),
+        ('subprocess.run([*git, "status"], check=True)', "subprocess.run requires exactly one argv list"),
         ('subprocess.Popen(["git"])', "subprocess.Popen is not allowed"),
         ('os.system("git")', "os.system is not allowed"),
         ('import os\nos.access("hook", os.X_OK)', "os.access is not allowed"),
