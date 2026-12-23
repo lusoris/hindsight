@@ -709,10 +709,38 @@ def test_the_check_writes_no_objects_into_the_repository(
     _exceptions(repo)
     subprocess.run(["git", "add", "osv-scanner.toml", "uv.lock"], check=True)
     before = subprocess.run(["git", "count-objects", "-v"], check=True, capture_output=True, text=True).stdout
-    run = _run_discovery()
+    objects = repo / ".git" / "objects"
+    # Root ignores the modes; the object count below still covers that case.
+    directories = [repo / ".git", objects]
+    for directory in directories:
+        directory.chmod(0o555)
+    try:
+        run = _run_discovery()
+    finally:
+        for directory in directories:
+            directory.chmod(0o755)
     assert run.returncode == 0, run.stderr
     assert "1 files, 0 errors" in run.stdout
     after = subprocess.run(["git", "count-objects", "-v"], check=True, capture_output=True, text=True).stdout
+    assert after == before
+
+
+def test_the_check_adds_no_shared_index(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With a split index, git writes the shared part to the Git directory even for a copied index."""
+    monkeypatch.chdir(repo)
+    _exceptions(repo)
+    subprocess.run(["git", "config", "core.splitIndex", "true"], check=True)
+    subprocess.run(["git", "config", "splitIndex.maxPercentChange", "0"], check=True)
+    subprocess.run(["git", "update-index", "--split-index"], check=True)
+    subprocess.run(
+        ["git", "-c", "splitIndex.maxPercentChange=100", "add", "osv-scanner.toml", "uv.lock"],
+        check=True,
+    )
+    before = subprocess.run(["ls", "-A", ".git"], check=True, capture_output=True, text=True).stdout
+    assert before.count("sharedindex.") == 1
+    run = _run_discovery()
+    assert run.returncode == 0, run.stderr
+    after = subprocess.run(["ls", "-A", ".git"], check=True, capture_output=True, text=True).stdout
     assert after == before
 
 

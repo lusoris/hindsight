@@ -133,7 +133,8 @@ select_index() {
 # their other index flags say, and nothing on disk can stand in for staged
 # content. A copy of the index keeps the original unlocked and unchanged, and a
 # temporary object store that only reads from the repository's own one takes the
-# new tree, so a read-only repository can be checked too.
+# new tree, so a read-only repository can be checked too. With a split index git
+# would still put a new shared part next to the original one, so that is off here.
 args=("$checker")
 objects=$tmp/objects
 mkdir -p "$objects/info"
@@ -149,7 +150,7 @@ add_tree() {
     printf '"%s"\n' "${store//$'\n'/\\n}" > "$objects/info/alternates"
     if ! cp -- "$index" "$tmp/index" ||
         ! tree=$(GIT_INDEX_FILE=$tmp/index GIT_OBJECT_DIRECTORY=$objects \
-            git --git-dir="$git_dir" write-tree) ||
+            git --git-dir="$git_dir" -c core.splitIndex=false write-tree) ||
         ! GIT_OBJECT_DIRECTORY=$objects git --git-dir="$git_dir" ls-tree -r -z --full-tree "$tree" > "$listing" ||
         ! "$python" "$checker" --needed-blobs "$listing" > "$tmp/ids" ||
         ! git --git-dir="$git_dir" cat-file --batch < "$tmp/ids" > "$blobs"; then
