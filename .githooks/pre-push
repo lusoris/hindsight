@@ -14,19 +14,25 @@ fi
 
 # An upstream merge brings in functions this fork did not write, and most pushes of one would fail on them.
 # The check measures a branch from the commit the remote already has, or else from origin/main, so only
-# upstream commits that neither of them contains would be counted.
+# upstream commits that this starting point does not contain would be counted.
 brings_in_upstream() {
     local head=$1 remote=$2 base
     git remote get-url upstream >/dev/null 2>&1 || return 1
     base=$(git merge-base upstream/main "$head" 2>/dev/null) || return 1
     # After a rewrite the check starts from origin/main again, so what the remote has does not count.
     git merge-base --is-ancestor "$remote" "$head" 2>/dev/null || remote=origin/main
-    [[ -n $(git rev-list -n 1 "$base" --not origin/main "$remote") ]]
+    [[ -n $(git rev-list -n 1 "$base" --not "$remote") ]]
 }
 
 # git passes one line for each pushed ref on stdin.
 checked=""
 while read -r ref head remote_ref remote; do
+    # Merging main into a pushed branch brings in functions that main already has. Measured from the pushed
+    # commit they would count, so the check gets the id of a new branch and starts from origin/main.
+    if fork=$(git merge-base origin/main "$head" 2>/dev/null) &&
+        ! git merge-base --is-ancestor "$fork" "$remote" 2>/dev/null; then
+        remote=${remote//?/0}
+    fi
     if ! brings_in_upstream "$head" "$remote"; then
         checked+="$ref $head $remote_ref $remote"$'\n'
         continue

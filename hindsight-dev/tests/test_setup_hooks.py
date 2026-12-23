@@ -249,6 +249,33 @@ def test_only_new_upstream_commits_skip_the_check(tmp_path: Path, case: str, ski
     assert (_git(clone, env, "ls-remote", "origin", "topic").stdout.split("\t")[0] == head) == skips
 
 
+# The real tool is the second case where it is installed.
+@pytest.mark.parametrize("tool", ["stub", "real"] if shutil.which("praetorctl") else ["stub"])
+def test_merging_main_into_a_pushed_branch_does_not_count_what_main_has(tmp_path: Path, tool: str) -> None:
+    """Upstream functions that landed on main neither skip the check nor count against the branch."""
+    env = _push_env(tmp_path)
+    clone = _make_push_clone(tmp_path, env)
+    _git(clone, env, "commit", "--quiet", "--allow-empty", "-m", "Own change")
+    _git(clone, env, "push", "--quiet", "--no-verify", "origin", "topic")
+    _git(clone, env, "checkout", "--quiet", "-b", "landed", "origin/main")
+    _add_upstream(clone, env)
+    _git(clone, env, "push", "--quiet", "--no-verify", "origin", "landed:main")
+    _git(clone, env, "checkout", "--quiet", "topic")
+    _git(clone, env, "merge", "--quiet", "--no-edit", "landed")
+    head = _git(clone, env, "rev-parse", "HEAD").stdout.strip()
+    if tool == "stub":
+        checked = _record_checked_refs(tmp_path)
+        _push(clone, env)
+        assert checked.read_text(encoding="utf-8") == f"refs/heads/topic {head} refs/heads/topic {'0' * 40}\n"
+        return
+    found = shutil.which("praetorctl")
+    assert found
+    (tmp_path / "bin/praetorctl").symlink_to(found)
+    result = _push(clone, env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "NOT checked" not in result.stderr
+
+
 def test_an_upstream_merge_beside_another_branch_leaves_that_one_checked(tmp_path: Path) -> None:
     """Each pushed branch is judged by its own commits."""
     env = _push_env(tmp_path)
