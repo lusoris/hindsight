@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 export default defineConfig({
   test: {
+    setupFiles: ["../../scripts/vitest/exit-with-parent.mjs"],
     env: {
       // Unit tests exercise code paths that emit diagnostics; keep them out of the REAL
       // ~/.hindsight/coding-agents-logs so a developer's trail isn't polluted with test noise.
