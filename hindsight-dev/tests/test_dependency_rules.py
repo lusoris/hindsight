@@ -10,7 +10,9 @@ def _members_with_overrides(root: Path) -> list[str]:
     """Name the workspace members with an overrides block; npm reads only the root's."""
     members = json.loads((root / "package.json").read_bytes())["workspaces"]
     manifests = [path for member in members for path in sorted(root.glob(f"{member}/package.json"))]
-    return [path.parent.relative_to(root).as_posix() for path in manifests if "overrides" in json.loads(path.read_bytes())]
+    return [
+        path.parent.relative_to(root).as_posix() for path in manifests if "overrides" in json.loads(path.read_bytes())
+    ]
 
 
 def _version_limits_lost_on_security_updates(rules: list[dict]) -> list[list[str]]:
