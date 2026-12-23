@@ -220,6 +220,7 @@ def _record_checked_refs(tmp_path: Path) -> Path:
         ("no upstream commit", 0),
         ("already on main", 0),
         ("already pushed", 0),
+        ("already pushed, then main merged", 1),
         ("no upstream remote", 0),
     ],
 )
@@ -233,18 +234,25 @@ def test_only_new_upstream_commits_skip_the_check(tmp_path: Path, case: str, ski
         _git(clone, env, "reset", "--quiet", "--hard", "origin/main")
     if case == "already on main":
         _git(clone, env, "push", "--quiet", "--no-verify", "origin", "topic:main")
-    if case in ("already pushed", "rewritten upstream merge"):
+    if case in ("already pushed", "already pushed, then main merged", "rewritten upstream merge"):
         _commit(clone, env, DOCUMENTED)
         _git(clone, env, "push", "--quiet", "--no-verify", "origin", "topic")
     if case == "rewritten upstream merge":
         _git(clone, env, "reset", "--quiet", "--hard", "upstream/main")
+    if case == "already pushed, then main merged":
+        # The check starts from origin/main again, which does not have the upstream commits.
+        _git(clone, env, "checkout", "--quiet", "-b", "landed", "origin/main")
+        _git(clone, env, "commit", "--quiet", "--allow-empty", "-m", "Main moves on")
+        _git(clone, env, "push", "--quiet", "--no-verify", "origin", "landed:main")
+        _git(clone, env, "checkout", "--quiet", "topic")
+        _git(clone, env, "merge", "--quiet", "--no-edit", "landed")
     if case == "no upstream remote":
         # Removing the remote with git would also delete its tracking branch.
         _git(clone, env, "config", "--remove-section", "remote.upstream")
     head = _commit(clone, env, DOCUMENTED + "\n")
     result = _push(clone, env, "+topic")
     assert result.returncode == 1 - skips, result.stderr
-    assert result.stderr.count("NOT checked for refs/heads/topic: it merges upstream commits") == skips
+    assert result.stderr.count("NOT checked for refs/heads/topic: it brings in upstream commits") == skips
     assert checked.exists() != skips
     assert (_git(clone, env, "ls-remote", "origin", "topic").stdout.split("\t")[0] == head) == skips
 
@@ -308,6 +316,37 @@ def test_an_outdated_main_stops_an_upstream_merge_and_stays_as_it_is(tmp_path: P
     _git(clone, env, "fetch", "--quiet", "origin")
     assert "NOT checked" not in _push(clone, env).stderr
     assert checked.exists()
+
+
+def test_an_unreadable_main_is_named(tmp_path: Path) -> None:
+    """When main on origin cannot be read, the hook says that its next line may rest on an old copy."""
+    env = _push_env(tmp_path)
+    clone = _make_push_clone(tmp_path, env)
+    checked = _record_checked_refs(tmp_path)
+    _add_upstream(clone, env)
+    # Pushes still reach the remote; reads go to a path that does not exist.
+    _git(clone, env, "config", "remote.origin.pushurl", "../remote.git")
+    _git(clone, env, "config", "remote.origin.url", "../missing.git")
+    result = _push(clone, env)
+    assert result.returncode == 0, result.stderr
+    assert "cannot read main on origin" in result.stderr
+    assert "NOT checked for refs/heads/topic" in result.stderr
+    assert not checked.exists()
+
+
+def test_a_tag_is_not_checked(tmp_path: Path) -> None:
+    """A tag push goes through, and a branch in the same push is still checked."""
+    env = _push_env(tmp_path)
+    clone = _make_push_clone(tmp_path, env)
+    checked = _record_checked_refs(tmp_path)
+    head = _commit(clone, env, UNDOCUMENTED)
+    _git(clone, env, "tag", "v1")
+    result = _push(clone, env, "v1")
+    assert result.returncode == 0, result.stderr
+    assert not checked.exists()
+    _git(clone, env, "tag", "v2")
+    assert _push(clone, env, "v2", "topic").returncode == 1
+    assert checked.read_text(encoding="utf-8") == f"refs/heads/topic {head} refs/heads/topic {'0' * 40}\n"
 
 
 def test_a_missing_tool_is_named_and_does_not_block(tmp_path: Path) -> None:

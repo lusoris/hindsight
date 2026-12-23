@@ -12,9 +12,9 @@ if ! command -v praetorctl >/dev/null 2>&1; then
     exit 0
 fi
 
-# An upstream merge brings in functions this fork did not write, and most pushes of one would fail on them.
-# The check measures a branch from the commit the remote already has, or else from origin/main, so only
-# upstream commits that this starting point does not contain would be counted.
+# Upstream commits bring in functions this fork did not write, and most pushes of them would fail the check.
+# It measures a branch from the commit the remote already has, or from origin/main for a new or rewritten
+# branch and after a merge of main. Only upstream commits missing from that starting point would be counted.
 brings_in_upstream() {
     local head=$1 remote=$2 base
     git remote get-url upstream >/dev/null 2>&1 || return 1
@@ -27,6 +27,8 @@ brings_in_upstream() {
 # git passes one line for each pushed ref on stdin.
 checked=""
 while read -r ref head remote_ref remote; do
+    # A tag names commits that were pushed with a branch, so there is nothing new to check.
+    [[ $remote_ref != refs/tags/* ]] || continue
     # Merging main into a pushed branch brings in functions that main already has. Measured from the pushed
     # commit they would count, so the check gets the id of a new branch and starts from origin/main.
     if fork=$(git merge-base origin/main "$head" 2>/dev/null) &&
@@ -39,16 +41,15 @@ while read -r ref head remote_ref remote; do
     fi
     # They may have landed since the last fetch. The hook does not fetch by itself: moving origin/main
     # unseen would make a later --force-with-lease accept commits nobody looked at.
-    # Without /dev/null, ssh would swallow the remaining ref lines.
     main=""
-    read -r main _ < <(git ls-remote origin refs/heads/main </dev/null) || true
+    read -r main _ < <(git ls-remote origin refs/heads/main) || true
     if [[ -z $main ]]; then
         echo "[hook] cannot read main on origin; the next line may rest on an old copy of it" >&2
     elif [[ $main != "$(git rev-parse origin/main)" ]]; then
-        echo "[hook] $ref merges upstream commits and origin/main is out of date: run 'git fetch origin', then push again" >&2
+        echo "[hook] $ref brings in upstream commits and origin/main is out of date: run 'git fetch origin', then push again" >&2
         exit 1
     fi
-    echo "[hook] docstring coverage NOT checked for $ref: it merges upstream commits that origin/main does not have" >&2
+    echo "[hook] docstring coverage NOT checked for $ref: it brings in upstream commits that origin/main does not have" >&2
 done
 
 [[ -z $checked ]] || praetorctl docstrings check --pre-push <<<"${checked%$'\n'}"
