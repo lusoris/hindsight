@@ -317,7 +317,7 @@ jobs:
           integrations-roo-code:
             - 'hindsight-integrations/roo-code/**'
           dev:
-            # test_dependency_rules.py checks that the version rules hold for security updates.
+            # test_dependency_rules.py checks for settings that a security update would override.
             - 'renovate.json'
             # test_setup_hooks.py verifies hook setup across worktrees.
             - 'scripts/setup-hooks.sh'

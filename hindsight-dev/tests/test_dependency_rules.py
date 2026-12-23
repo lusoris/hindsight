@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -15,9 +17,21 @@ def _members_with_overrides(root: Path) -> list[str]:
     ]
 
 
-def _version_limits_lost_on_security_updates(rules: list[dict]) -> list[list[str]]:
-    """Name the packages of each allowedVersions rule; Renovate replaces that limit in a security update."""
-    return [rule.get("matchPackageNames", []) for rule in rules if "allowedVersions" in rule]
+def _settings_that_lift_a_block(config: dict) -> list[str]:
+    """Name each setting in renovate.json that lets a security update past a rule that blocks it.
+
+    Renovate appends one rule per advisory after ours. That rule replaces allowedVersions, and it forces
+    every key of vulnerabilityAlerts, so enabled: true there overrides enabled: false here. The family
+    preset is a separate file and is not read; it does not set the key.
+    """
+    found = [preset for preset in config["extends"] if preset.startswith(":enableVulnerabilityAlerts")]
+    if "enabled" in config.get("vulnerabilityAlerts", {}):
+        found.append("vulnerabilityAlerts.enabled")
+    for number, rule in enumerate(config["packageRules"]):
+        found += [f"packageRules[{number}].{key}" for key in ("allowedVersions", "force") if key in rule]
+        if rule.get("enabled") is True:
+            found.append(f"packageRules[{number}].enabled")
+    return found
 
 
 def test_no_workspace_member_has_overrides() -> None:
@@ -34,19 +48,29 @@ def test_an_override_in_a_member_is_named(tmp_path: Path) -> None:
     assert _members_with_overrides(tmp_path) == ["docs", "tools/x"]
 
 
-def test_renovate_rules_hold_for_security_updates() -> None:
-    """Block an update with matchUpdateTypes and enabled: false instead of allowedVersions."""
-    rules = json.loads((ROOT / "renovate.json").read_bytes())["packageRules"]
-    assert _version_limits_lost_on_security_updates(rules) == []
+def test_no_setting_lifts_a_block_in_a_security_update() -> None:
+    """Block an update with matchUpdateTypes and enabled: false, and do not force security updates on."""
+    assert _settings_that_lift_a_block(json.loads((ROOT / "renovate.json").read_bytes())) == []
 
 
-def test_a_version_limit_is_named() -> None:
-    """Only the rule with allowedVersions is reported."""
-    rules = [
-        {"matchPackageNames": ["tar"], "allowedVersions": "<8.0.0"},
-        {"matchPackageNames": ["left"], "matchUpdateTypes": ["major"], "enabled": False},
-    ]
-    assert _version_limits_lost_on_security_updates(rules) == [["tar"]]
+@pytest.mark.parametrize(
+    ("change", "named"),
+    [
+        (
+            {"extends": [":enableVulnerabilityAlertsWithLabel(security)"]},
+            ":enableVulnerabilityAlertsWithLabel(security)",
+        ),
+        ({"vulnerabilityAlerts": {"enabled": True}}, "vulnerabilityAlerts.enabled"),
+        ({"packageRules": [{"allowedVersions": "<8.0.0"}]}, "packageRules[0].allowedVersions"),
+        ({"packageRules": [{"force": {"enabled": True}}]}, "packageRules[0].force"),
+        ({"packageRules": [{"matchDepNames": ["tar"], "enabled": True}]}, "packageRules[0].enabled"),
+    ],
+)
+def test_a_setting_that_lifts_a_block_is_named(change: dict, named: str) -> None:
+    """A rule that only disables an update is not reported; each of these settings is."""
+    config = {"extends": ["github>plurano/horistes"], "packageRules": [{"enabled": False}]}
+    assert _settings_that_lift_a_block(config) == []
+    assert _settings_that_lift_a_block(config | change) == [named]
 
 
 def test_tar_majors_are_disabled_where_tar_is_overridden() -> None:
