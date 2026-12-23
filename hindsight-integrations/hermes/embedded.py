@@ -12,7 +12,9 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +36,15 @@ _PORT_HEALTH_GRACE_ENV = "HINDSIGHT_EMBED_PORT_HEALTH_GRACE_TIMEOUT"
 # The daemon's database: hindsight-embed reads the first name before the second.
 _EMBED_DATABASE_URL = "HINDSIGHT_EMBED_API_DATABASE_URL"
 _API_DATABASE_URL = "HINDSIGHT_API_DATABASE_URL"
+_API_PORT = "HINDSIGHT_API_PORT"
+_TENANT_API_KEY = "HINDSIGHT_API_TENANT_API_KEY"
+# hindsight-embed takes these from the profile env alone, never from the config of a start.
+_FILE_ONLY_KEYS = (
+    _API_PORT,
+    "HINDSIGHT_EMBED_API_VERSION",
+    "HINDSIGHT_EMBED_CP_VERSION",
+    "HINDSIGHT_EMBED_CP_PORT",
+)
 
 # Stale embedded-daemon connection markers (client recreated, operation retried once).
 _RETRIABLE_CONNECTION_MARKERS = (
@@ -236,14 +247,14 @@ def _pg0_instance(url: str) -> str | None:
     return url.removeprefix("pg0://").rsplit("@", 1)[-1].partition("?")[0].partition(":")[0]
 
 
-def _database_pin(manager: Any, profile: str) -> str | None:
+def _database_pin(manager: Any, profile: str, on_disk: dict[str, str]) -> str | None:
     """The profile's own pg0 URL when an inherited database URL would move *profile* off it, else None.
+    *on_disk* holds the settings saved in the profile env.
 
     The hindsight-embed releases this plugin allowed before (< 1) ignored ``HINDSIGHT_API_DATABASE_URL``
     and always used the profile's own pg0. Since 1.2.0 the daemon connects to that URL, so an update alone
     would hide every stored memory and send new ones to another database. A profile whose pg0 exists keeps
     it, unless ``HINDSIGHT_EMBED_API_DATABASE_URL`` was chosen in the profile env or the environment."""
-    on_disk = _load_simple_env(_embedded_profile_env_path({"profile": profile}))
     if on_disk.get(_EMBED_DATABASE_URL) or os.environ.get(_EMBED_DATABASE_URL):
         return None  # chosen on purpose
     url = on_disk.get(_API_DATABASE_URL) or os.environ.get(_API_DATABASE_URL)
@@ -261,7 +272,9 @@ def _database_pin(manager: Any, profile: str) -> str | None:
 _PINNED_PROFILES: set[str] = set()
 
 
-def _pin_profile_database(manager: Any, config: dict[str, str], profile: str) -> dict[str, str]:
+def _pin_profile_database(
+    manager: Any, config: dict[str, str], profile: str, on_disk: dict[str, str]
+) -> dict[str, str]:
     """*config* with the profile's own database added when an inherited URL would move it (see _database_pin).
 
     The pin travels in the config handed to ``ensure_running``, never in a file: hindsight-embed 1.3.1 merges
@@ -270,12 +283,9 @@ def _pin_profile_database(manager: Any, config: dict[str, str], profile: str) ->
     keys. So the pin applies exactly at the manager's own launch decision, whether a daemon was running or
     not, and the profile env stays the user's. A daemon started outside Hermes (the ``hindsight-embed`` CLI)
     gets no pin; the warning says how to make it permanent."""
-    own = _database_pin(manager, profile)
+    own = _database_pin(manager, profile, on_disk)
     if own is None:
-        # Hand a choice saved in the profile env over too: hindsight-embed reads the file as plain UTF-8, so a
-        # BOM hides the first key from it, and the daemon would then follow an inherited URL.
-        chosen = _load_simple_env(_embedded_profile_env_path({"profile": profile})).get(_EMBED_DATABASE_URL)
-        return {**config, _EMBED_DATABASE_URL: chosen} if chosen else config
+        return config
     if profile not in _PINNED_PROFILES:
         _PINNED_PROFILES.add(profile)
         # Never log the URL itself: it can hold a password.
@@ -292,8 +302,103 @@ def _pin_profile_database(manager: Any, config: dict[str, str], profile: str) ->
     return {**config, _EMBED_DATABASE_URL: own}
 
 
-def _start_daemon(config: dict[str, str], profile: str) -> str:
-    """Start (or reuse) the out-of-process daemon for *profile* and return its base URL.
+def _append_setting(profile_env: Path, key: str, value: str) -> None:
+    """Append one line to *profile_env*, where hindsight-embed uses the last value of a key.
+
+    An append goes through a symlink and leaves the file's mode, its other lines and an editor's save alone.
+    The newline in front is always written: an editor could drop the last one after any check for it.
+    """
+    fd = os.open(profile_env, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(f"\n{key}={value}\n".encode())
+
+
+def _save_profile_port(profile_env: Path, port: int) -> None:
+    """Save the daemon's port unless hindsight-embed already finds a usable one in *profile_env*."""
+    text = _read_env_text(profile_env, "utf-8")  # as hindsight-embed reads it, so a byte order mark hides a port
+    try:
+        int(_parse_env_text(text).get(_API_PORT, ""))
+        return
+    except ValueError:
+        _append_setting(profile_env, _API_PORT, str(port))
+    unread = _parse_env_text(text.removeprefix("\ufeff")).get(_API_PORT)
+    if unread and unread != str(port):
+        logger.warning(
+            "hindsight-embed could not read %s=%s in %s; the daemon runs on port %s, which is now saved there.",
+            _API_PORT,
+            unread,
+            profile_env,
+            port,
+        )
+
+
+def _repeat_hidden_settings(profile_env: Path, hidden: dict[str, str]) -> None:
+    """Repeat each file-only setting in *hidden* on a line that hindsight-embed can read."""
+    for key in _FILE_ONLY_KEYS:
+        if hidden.get(key):
+            try:
+                _append_setting(profile_env, key, hidden[key])
+            except OSError as exc:
+                logger.warning("%s in %s is hidden by a byte order mark: %s", key, profile_env, exc)
+
+
+@dataclass(frozen=True)
+class _RunningDaemon:
+    """What a client needs to reach a daemon: its address and the tenant key it was started with, if any."""
+
+    url: str
+    tenant_key: str | None
+
+
+def _take_over_registration(manager: Any, profile_env: Path) -> list[_RunningDaemon]:
+    """Keep *manager* from rewriting an existing *profile_env*; the returned list receives the running daemon.
+
+    hindsight-embed 1.3.1 registers the profile whenever a daemon starts or is reused, and that replaces the whole
+    file: a symlink becomes a plain file, comments go, and each value loses one layer of quotes. The file already
+    holds the user's settings, so all it can need is the port. A missing file is still written by hindsight-embed.
+    """
+    daemons: list[_RunningDaemon] = []
+    register: Callable[[str, int, dict[str, str]], None] | None = getattr(manager, "_register_profile", None)
+
+    def register_in_place(profile: str, port: int, config: dict[str, str]) -> None:
+        """Stand in for ``_register_profile``; like it, never fail the start."""
+        # After a launch, config is what the daemon got: the profile env merged with the config of the start.
+        daemons.append(_RunningDaemon(f"http://127.0.0.1:{port}", config.get(_TENANT_API_KEY)))
+        if register and not os.path.lexists(profile_env):
+            register(profile, port, config)
+            return
+        port_in_file = False
+        try:
+            _save_profile_port(profile_env, port)
+            port_in_file = True
+        except OSError as exc:
+            logger.warning("Could not save port %s in %s: %s", port, profile_env, exc)
+        try:
+            _record_profile_use(manager, profile, port_in_file=port_in_file)
+        except Exception as exc:
+            logger.warning("Could not list profile %r for the hindsight-embed CLI: %s", profile, exc)
+
+    manager._register_profile = register_in_place
+    return daemons
+
+
+def _record_profile_use(manager: Any, profile: str, *, port_in_file: bool) -> None:
+    """List *profile* in hindsight-embed's metadata, as its ``create_profile`` does after writing the file.
+
+    Older releases kept the port there. It goes once the profile env holds one, else it would stay reserved.
+    """
+    profiles = manager._profile_manager
+    metadata = profiles._load_metadata()
+    now = datetime.now(timezone.utc).isoformat()
+    entry = metadata.profiles.setdefault(profile, {"created_at": now})
+    entry["last_used"] = now
+    if port_in_file:
+        entry.pop("port", None)
+    profiles._save_metadata(metadata)
+
+
+def _start_daemon(config: dict[str, str], profile: str) -> _RunningDaemon:
+    """Start (or reuse) the out-of-process daemon for *profile* and return how to reach it.
 
     This is what ``hindsight.HindsightEmbedded`` does internally — it is a composition of
     ``hindsight_client.Hindsight`` + ``hindsight_embed.get_embed_manager()`` and nothing more
@@ -310,16 +415,36 @@ def _start_daemon(config: dict[str, str], profile: str) -> str:
     from hindsight_embed import get_embed_manager
 
     manager = get_embed_manager()
+    profile_env = _embedded_profile_env_path({"profile": profile})
     # An unreadable profile env (say, mode 000) raises here: whether to pin is unknown then, and the manager's own
     # is_running reads the same file, so a running daemon could not be found either.
-    config = _pin_profile_database(manager, config, profile)
+    text = _read_env_text(profile_env, "utf-8")
+    saved = _parse_env_text(text.removeprefix("\ufeff"))
+    # hindsight-embed reads the file as plain UTF-8, so a BOM hides the first setting from it. Compare two views of
+    # one text: a setting that is merely gone from the file was removed on purpose.
+    visible = _parse_env_text(text)
+    hidden = {key: value for key, value in saved.items() if key.startswith("HINDSIGHT_") and key not in visible}
+    _repeat_hidden_settings(profile_env, hidden)
+    # The manager merges config over the file it reads after taking its start lock. So hand over only what it cannot
+    # read there, and the database choice, which the pin below is decided on; any other edit until then counts.
+    handed_over = {
+        key: value
+        for key, value in saved.items()
+        if key in (_EMBED_DATABASE_URL, _API_DATABASE_URL) or (key in hidden and key not in _FILE_ONLY_KEYS)
+    }
+    config = _pin_profile_database(manager, {**handed_over, **config}, profile, saved)
+    daemons: list[_RunningDaemon] = []
     if _embed_scrubs_parent_env():
+        daemons = _take_over_registration(manager, profile_env)
         started = manager.ensure_running(config, profile)
+        if started and not daemons:
+            logger.warning("hindsight-embed did not register profile %r; check that %s is intact", profile, profile_env)
     else:
         started = manager.is_running(profile) or _start_daemon_in_clean_child(config, profile)
     if not started:
         raise RuntimeError(f"Failed to start the Hindsight daemon for profile {profile!r}")
-    return manager.get_url(profile)
+    # get_url reads the port from the file again, where an editor may have changed it since.
+    return daemons[-1] if daemons else _RunningDaemon(manager.get_url(profile), config.get(_TENANT_API_KEY))
 
 
 def _stop_daemon(profile: str) -> bool:
@@ -345,16 +470,25 @@ def _daemon_is_running(profile: str) -> bool:
         return False
 
 
-def _load_simple_env(path, *, unquote: bool = True) -> dict[str, str]:
+def _load_simple_env(path: Path, *, unquote: bool = True, encoding: str = "utf-8-sig") -> dict[str, str]:
     """Parse a KEY=VALUE env file the way the daemon does (``hindsight_embed.profile_manager.parse_env_file``):
     comments and blank lines skipped, ``export KEY=value`` accepted, one pair of matching surrounding quotes
     dropped, the last assignment of a key kept. utf-8-sig: also used on the Hermes .env during post_setup,
     where a Notepad BOM would stick to the first key. ``unquote=False`` keeps each value as written, quotes
     included, for a rewrite that must hand the daemon the same text it would have read."""
+    return _parse_env_text(_read_env_text(path, encoding), unquote=unquote)
+
+
+def _read_env_text(path: Path, encoding: str) -> str:
+    """The text of an env file, "" when there is none."""
     try:
-        text = path.read_text(encoding="utf-8-sig", errors="replace")
+        return path.read_text(encoding=encoding, errors="replace")
     except FileNotFoundError:  # not exists(): that also calls a file in an inaccessible folder missing
-        return {}
+        return ""
+
+
+def _parse_env_text(text: str, *, unquote: bool = True) -> dict[str, str]:
+    """The settings in the text of an env file, see _load_simple_env."""
     env: dict[str, str] = {}
     for raw in text.splitlines():
         line = raw.strip()
