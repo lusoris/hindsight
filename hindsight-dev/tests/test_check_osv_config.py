@@ -309,10 +309,23 @@ def test_staged_symlinks_resolve_as_in_a_checkout(repo: Path, target: str, valid
     (repo / "link").symlink_to(target)
     (repo / "hop").symlink_to("nested/data.py")
     subprocess.run(["git", "-C", repo, "add", "link", "hop"], check=True)
-    # "../repo" only resolves while the checkout keeps that name; everything else must match the disk.
-    assert (repo / "link").exists() == (valid or target.startswith("../"))
+    # "../repo" only resolves while the checkout keeps that name, and an absolute target depends on
+    # the host; everything else must match the disk.
+    if not target.startswith(("../", "/")):
+        assert (repo / "link").exists() == valid
     errors = _check_file(_exceptions(repo / "nested", ("GHSA-a", "Evidence: link. Trigger: a fix.")))
     assert (errors == []) == valid, errors
+
+
+def test_a_staged_symlink_with_an_empty_target_is_refused(repo: Path) -> None:
+    """Git can hold such a link, but no checkout can create it."""
+    git = ["git", "-C", str(repo)]
+    (repo / "empty").write_text("")
+    blob = subprocess.run([*git, "hash-object", "-w", "empty"], capture_output=True, text=True, check=True)
+    entry = f"120000,{blob.stdout.strip()},nested/link"
+    subprocess.run([*git, "update-index", "--add", "--cacheinfo", entry], check=True)
+    errors = _check_file(_exceptions(repo / "nested", ("GHSA-a", "Evidence: nested/link. Trigger: a fix.")))
+    assert len(errors) == 1 and "'nested/link' does not resolve" in errors[0]
 
 
 def test_staged_evidence_missing_on_disk_counts(repo: Path) -> None:

@@ -84,7 +84,7 @@ ALLOWED_BUILTINS = {
     "tuple",
 }
 
-# All 112 measured attribute names are needed by the fixtures. Checking every
+# All of these measured attribute names are needed by the fixtures. Checking every
 # attribute also closes paths through local objects, beyond imported-module roots.
 ALLOWED_ATTRIBUTE_NAMES = {
     "CERT_REQUIRED",

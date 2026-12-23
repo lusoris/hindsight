@@ -213,7 +213,8 @@ class StagedTree:
                 resolved.append(part)
                 continue
             followed += 1
-            if target.startswith("/") or followed > MAX_LINKS:
+            # No checkout can create a link with an empty target.
+            if not target or target.startswith("/") or followed > MAX_LINKS:
                 return None
             pending.extend(target.split("/")[::-1])
         return Path(*resolved)

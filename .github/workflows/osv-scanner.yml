@@ -26,6 +26,7 @@ jobs:
       # osv-scanner skips a config it cannot parse and only logs it, which
       # would drop every exception in that directory; fail on it instead.
       - name: Check exception files
+        id: exceptions
         run: scripts/check-osv-config.sh
         env:
           # Also check that each exception's trigger names a release that
@@ -35,13 +36,22 @@ jobs:
       # change them is checked by osv-exception-approval.yml, which runs from
       # the base branch so a pull request cannot rewrite that check.
       # Exits non-zero on any finding the config does not except, and on a
-      # failed scan. It also runs when the exception check failed (say, OSV
-      # now lists a fixed release a trigger does not name), so that run still
-      # reports its lockfile findings; the job fails on the check either way.
+      # failed scan.
       - name: Scan lockfiles
-        if: ${{ !cancelled() }}
         uses: google/osv-scanner-action/osv-scanner-action@b1d267aea5211fa648d9d442fa64b90dbdcbdd36 # v2.7.0
         with:
           scan-args: |-
+            --recursive
+            ./
+      # A failed exception check (say, OSV now lists a fixed release a trigger
+      # does not name) must not hide the lockfile findings. The refused
+      # exceptions must not filter them either, so this scan reads an empty
+      # config instead. The job fails on the check either way.
+      - name: Scan lockfiles without exceptions
+        if: ${{ failure() && steps.exceptions.outcome == 'failure' }}
+        uses: google/osv-scanner-action/osv-scanner-action@b1d267aea5211fa648d9d442fa64b90dbdcbdd36 # v2.7.0
+        with:
+          scan-args: |-
+            --config=/dev/null
             --recursive
             ./
