@@ -47,3 +47,25 @@ def test_a_version_limit_is_named() -> None:
         {"matchPackageNames": ["left"], "matchUpdateTypes": ["major"], "enabled": False},
     ]
     assert _version_limits_lost_on_security_updates(rules) == [["tar"]]
+
+
+def test_tar_majors_are_disabled_where_tar_is_overridden() -> None:
+    """Each package that overrides tar for pacote is covered by one rule, and no other rule names tar."""
+    manifests = sorted((ROOT / "hindsight-integrations").glob("*/package.json"))
+    overriding = [
+        path.relative_to(ROOT).as_posix()
+        for path in manifests
+        if "tar" in json.loads(path.read_bytes()).get("overrides", {})
+    ]
+    assert overriding, "no package overrides tar any more: remove the renovate.json rule and this test"
+    rules = json.loads((ROOT / "renovate.json").read_bytes())["packageRules"]
+    tar_rules = [rule for rule in rules if "tar" in rule.get("matchPackageNames", [])]
+    assert [{key: value for key, value in rule.items() if key != "description"} for rule in tar_rules] == [
+        {
+            "matchManagers": ["npm"],
+            "matchFileNames": overriding,
+            "matchPackageNames": ["tar"],
+            "matchUpdateTypes": ["major"],
+            "enabled": False,
+        }
+    ]
