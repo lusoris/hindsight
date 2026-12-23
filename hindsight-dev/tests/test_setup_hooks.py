@@ -117,7 +117,18 @@ def test_setup_from_main_checkout(tmp_path: Path, subdirectory: str) -> None:
     _assert_hook_blocks_commit(root, env)
 
 
-def _make_push_clone(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+def _push_env(tmp_path: Path) -> dict[str, str]:
+    """Keep inherited Git settings out, and find only the tools in the fixture's own bin directory."""
+    return {
+        **{key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
+        "PATH": str(tmp_path / "bin"),
+        "HOME": str(tmp_path),
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+
+
+def _make_push_clone(tmp_path: Path, env: dict[str, str]) -> Path:
     """Make a clone with the real hook and one pushed commit; its PATH has git and bash but no praetorctl."""
     tools = tmp_path / "bin"
     tools.mkdir()
@@ -125,13 +136,6 @@ def _make_push_clone(tmp_path: Path) -> tuple[Path, dict[str, str]]:
         found = shutil.which(name)
         assert found, name
         (tools / name).symlink_to(found)
-    env = {
-        **{key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
-        "PATH": str(tools),
-        "HOME": str(tmp_path),
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_CONFIG_NOSYSTEM": "1",
-    }
     clone = tmp_path / "clone"
     _git(tmp_path, env, "init", "--quiet", "--bare", "--initial-branch=main", "remote.git")
     _git(tmp_path, env, "init", "--quiet", "--initial-branch=main", "clone")
@@ -147,7 +151,7 @@ def _make_push_clone(tmp_path: Path) -> tuple[Path, dict[str, str]]:
     shutil.copy2(SOURCE_ROOT / ".githooks/pre-push", hooks / "pre-push")
     _git(clone, env, "config", "core.hooksPath", ".githooks")
     _git(clone, env, "checkout", "--quiet", "-b", "topic")
-    return clone, env
+    return clone
 
 
 def _commit(clone: Path, env: dict[str, str], source: str) -> str:
@@ -180,7 +184,8 @@ def _push(clone: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
 @pytest.mark.parametrize("status", [0, 1])
 def test_the_check_decides_the_push(tmp_path: Path, status: int) -> None:
     """The hook hands the pushed refs to praetorctl, and a failing check stops the push."""
-    clone, env = _make_push_clone(tmp_path)
+    env = _push_env(tmp_path)
+    clone = _make_push_clone(tmp_path, env)
     stub = tmp_path / "bin/praetorctl"
     stub.write_text(f'#!/bin/bash\n{{ echo "$@"; cat; }} >"$HOME/call"\nexit {status}\n', encoding="utf-8")
     stub.chmod(0o755)
@@ -188,22 +193,26 @@ def test_the_check_decides_the_push(tmp_path: Path, status: int) -> None:
     result = _push(clone, env)
     arguments, refs = (tmp_path / "call").read_text(encoding="utf-8").splitlines()
     assert arguments == "docstrings check --pre-push"
-    assert refs.split()[:3] == ["refs/heads/topic", head, "refs/heads/topic"]
+    assert refs == f"refs/heads/topic {head} refs/heads/topic {'0' * 40}"
     assert result.returncode == status, result.stderr
     assert _remote_heads(clone, env) == (["main"] if status else ["main", "topic"])
 
 
-@pytest.mark.parametrize("merged", ["", "upstream", "landed"])
+@pytest.mark.parametrize("merged", ["", "upstream", "landed", "landed since the last fetch"])
 def test_an_upstream_merge_is_named_and_not_checked(tmp_path: Path, merged: str) -> None:
     """Only a push that brings in upstream commits skips the check, not one after they landed on main."""
-    clone, env = _make_push_clone(tmp_path)
+    env = _push_env(tmp_path)
+    clone = _make_push_clone(tmp_path, env)
     stub = tmp_path / "bin/praetorctl"
     stub.write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
     stub.chmod(0o755)
     upstream = _commit(clone, env, UNDOCUMENTED)
     _git(clone, env, "update-ref", "refs/remotes/upstream/main", upstream)
-    if merged == "landed":
-        _git(clone, env, "update-ref", "refs/remotes/origin/main", upstream)
+    if merged.startswith("landed"):
+        seed = _git(clone, env, "rev-parse", "origin/main").stdout.strip()
+        _git(clone, env, "push", "--quiet", "--no-verify", "origin", "topic:main")
+        if merged != "landed":
+            _git(clone, env, "update-ref", "refs/remotes/origin/main", seed)
     if not merged:
         _git(clone, env, "reset", "--quiet", "--hard", "origin/main")
     _commit(clone, env, DOCUMENTED)
@@ -214,7 +223,8 @@ def test_an_upstream_merge_is_named_and_not_checked(tmp_path: Path, merged: str)
 
 def test_a_missing_tool_is_named_and_does_not_block(tmp_path: Path) -> None:
     """Contributors without praetorctl can push, and the hook says that nothing was checked."""
-    clone, env = _make_push_clone(tmp_path)
+    env = _push_env(tmp_path)
+    clone = _make_push_clone(tmp_path, env)
     _commit(clone, env, UNDOCUMENTED)
     result = _push(clone, env)
     assert result.returncode == 0, result.stderr
@@ -228,7 +238,8 @@ def test_a_missing_tool_is_named_and_does_not_block(tmp_path: Path) -> None:
 )
 def test_the_real_check_refuses_an_undocumented_private_function(tmp_path: Path, source: str, status: int) -> None:
     """With the real tool, an undocumented private helper stops the push and its name is reported."""
-    clone, env = _make_push_clone(tmp_path)
+    env = _push_env(tmp_path)
+    clone = _make_push_clone(tmp_path, env)
     found = shutil.which("praetorctl")
     assert found
     (tmp_path / "bin/praetorctl").symlink_to(found)

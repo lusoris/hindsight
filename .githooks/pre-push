@@ -16,12 +16,25 @@ fi
 refs=$(cat)
 
 # An upstream merge brings in functions this fork did not write, and most pushes of one would fail on them.
-while read -r _ head _; do
-    if base=$(git merge-base upstream/main "$head" 2>/dev/null) &&
-        [[ -n $(git rev-list -n 1 "$base" --not origin/main) ]]; then
+merges_new_upstream() {
+    local head base
+    while read -r _ head _; do
+        if base=$(git merge-base upstream/main "$head" 2>/dev/null) &&
+            [[ -n $(git rev-list -n 1 "$base" --not origin/main) ]]; then
+            return 0
+        fi
+    done <<<"$refs"
+    return 1
+}
+
+if merges_new_upstream; then
+    # They may have landed since the last fetch, so ask the remote before skipping the check.
+    git fetch --quiet origin main ||
+        echo "[hook] cannot refresh origin/main; the next line may rest on an old copy of it" >&2
+    if merges_new_upstream; then
         echo "[hook] docstring coverage NOT checked: the push merges upstream commits that origin/main does not have" >&2
         exit 0
     fi
-done <<<"$refs"
+fi
 
 exec praetorctl docstrings check --pre-push <<<"$refs"
