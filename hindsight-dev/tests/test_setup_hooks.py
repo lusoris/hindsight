@@ -168,10 +168,10 @@ def _remote_heads(clone: Path, env: dict[str, str]) -> list[str]:
     return [line.split("\t")[1].removeprefix("refs/heads/") for line in lines]
 
 
-def _push(clone: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    """Push the topic branch and return the finished process, whatever its exit code."""
+def _push(clone: Path, env: dict[str, str], *refs: str) -> subprocess.CompletedProcess[str]:
+    """Push refs, or the topic branch, and return the finished process, whatever its exit code."""
     return subprocess.run(
-        ["git", "push", "origin", "topic"],
+        ["git", "push", "origin", *(refs or ("topic",))],
         cwd=clone,
         env=env,
         capture_output=True,
@@ -198,27 +198,89 @@ def test_the_check_decides_the_push(tmp_path: Path, status: int) -> None:
     assert _remote_heads(clone, env) == (["main"] if status else ["main", "topic"])
 
 
-@pytest.mark.parametrize("merged", ["", "upstream", "landed", "landed since the last fetch"])
-def test_an_upstream_merge_is_named_and_not_checked(tmp_path: Path, merged: str) -> None:
-    """Only a push that brings in upstream commits skips the check, not one after they landed on main."""
+def _add_upstream(clone: Path, env: dict[str, str]) -> None:
+    """Commit an undocumented function on the topic branch and make it the tip of upstream's main."""
+    _git(clone, env, "remote", "add", "upstream", "../upstream.git")
+    _git(clone, env, "update-ref", "refs/remotes/upstream/main", _commit(clone, env, UNDOCUMENTED))
+
+
+def _record_checked_refs(tmp_path: Path) -> Path:
+    """Install a praetorctl that refuses every push, and return the file it writes the ref lines to."""
+    stub = tmp_path / "bin/praetorctl"
+    stub.write_text('#!/bin/bash\ncat >"$HOME/checked"\nexit 1\n', encoding="utf-8")
+    stub.chmod(0o755)
+    return tmp_path / "checked"
+
+
+@pytest.mark.parametrize(
+    ("case", "skips"),
+    [
+        ("upstream merge", 1),
+        ("rewritten upstream merge", 1),
+        ("no upstream commit", 0),
+        ("already on main", 0),
+        ("already pushed", 0),
+        ("no upstream remote", 0),
+    ],
+)
+def test_only_new_upstream_commits_skip_the_check(tmp_path: Path, case: str, skips: int) -> None:
+    """A branch skips the check only when it brings in upstream commits that the check would count."""
     env = _push_env(tmp_path)
     clone = _make_push_clone(tmp_path, env)
-    stub = tmp_path / "bin/praetorctl"
-    stub.write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
-    stub.chmod(0o755)
-    upstream = _commit(clone, env, UNDOCUMENTED)
-    _git(clone, env, "update-ref", "refs/remotes/upstream/main", upstream)
-    if merged.startswith("landed"):
-        seed = _git(clone, env, "rev-parse", "origin/main").stdout.strip()
-        _git(clone, env, "push", "--quiet", "--no-verify", "origin", "topic:main")
-        if merged != "landed":
-            _git(clone, env, "update-ref", "refs/remotes/origin/main", seed)
-    if not merged:
+    checked = _record_checked_refs(tmp_path)
+    _add_upstream(clone, env)
+    if case == "no upstream commit":
         _git(clone, env, "reset", "--quiet", "--hard", "origin/main")
+    if case == "already on main":
+        _git(clone, env, "push", "--quiet", "--no-verify", "origin", "topic:main")
+    if case in ("already pushed", "rewritten upstream merge"):
+        _commit(clone, env, DOCUMENTED)
+        _git(clone, env, "push", "--quiet", "--no-verify", "origin", "topic")
+    if case == "rewritten upstream merge":
+        _git(clone, env, "reset", "--quiet", "--hard", "upstream/main")
+    if case == "no upstream remote":
+        # Removing the remote with git would also delete its tracking branch.
+        _git(clone, env, "config", "--remove-section", "remote.upstream")
+    head = _commit(clone, env, DOCUMENTED + "\n")
+    result = _push(clone, env, "+topic")
+    assert result.returncode == 1 - skips, result.stderr
+    assert result.stderr.count("NOT checked for refs/heads/topic: it merges upstream commits") == skips
+    assert checked.exists() != skips
+    assert (_git(clone, env, "ls-remote", "origin", "topic").stdout.split("\t")[0] == head) == skips
+
+
+def test_an_upstream_merge_beside_another_branch_leaves_that_one_checked(tmp_path: Path) -> None:
+    """Each pushed branch is judged by its own commits."""
+    env = _push_env(tmp_path)
+    clone = _make_push_clone(tmp_path, env)
+    checked = _record_checked_refs(tmp_path)
+    _add_upstream(clone, env)
+    _git(clone, env, "checkout", "--quiet", "-b", "other", "origin/main")
+    head = _commit(clone, env, DOCUMENTED)
+    result = _push(clone, env, "topic", "other")
+    assert "NOT checked for refs/heads/topic" in result.stderr
+    assert checked.read_text(encoding="utf-8") == f"refs/heads/other {head} refs/heads/other {'0' * 40}\n"
+    assert _remote_heads(clone, env) == ["main"]
+
+
+def test_an_outdated_main_stops_an_upstream_merge_and_stays_as_it_is(tmp_path: Path) -> None:
+    """The commits may have landed already; moving origin/main unseen would defeat --force-with-lease."""
+    env = _push_env(tmp_path)
+    clone = _make_push_clone(tmp_path, env)
+    checked = _record_checked_refs(tmp_path)
+    _add_upstream(clone, env)
+    seed = _git(clone, env, "rev-parse", "origin/main").stdout
+    _git(clone, env, "push", "--quiet", "--no-verify", "origin", "topic:main")
+    _git(clone, env, "update-ref", "refs/remotes/origin/main", seed.strip())
     _commit(clone, env, DOCUMENTED)
     result = _push(clone, env)
-    assert result.stderr.count("the push merges upstream commits") == (1 if merged == "upstream" else 0)
-    assert _remote_heads(clone, env) == (["main", "topic"] if merged == "upstream" else ["main"])
+    assert "origin/main is out of date: run 'git fetch origin', then push again" in result.stderr
+    assert _remote_heads(clone, env) == ["main"]
+    assert _git(clone, env, "rev-parse", "origin/main").stdout == seed
+    assert not checked.exists()
+    _git(clone, env, "fetch", "--quiet", "origin")
+    assert "NOT checked" not in _push(clone, env).stderr
+    assert checked.exists()
 
 
 def test_a_missing_tool_is_named_and_does_not_block(tmp_path: Path) -> None:
