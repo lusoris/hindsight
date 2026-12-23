@@ -29,7 +29,7 @@ Self-hosted Hindsight (Docker)
 - A [Cloudflare](https://www.cloudflare.com/) account with a domain
 - A running self-hosted Hindsight instance (see [self-hosting quickstart](https://vectorize.io/hindsight/quickstart/self-hosting))
 - A [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/) exposing your Hindsight instance
-- [Node.js](https://nodejs.org/) (v18+)
+- [Node.js](https://nodejs.org/) (v22.19+)
 
 ## Setup
 
