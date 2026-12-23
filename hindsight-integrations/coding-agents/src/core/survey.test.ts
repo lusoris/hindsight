@@ -526,16 +526,20 @@ describe("startCodebaseSurvey", () => {
       expect(await runHook()).toBe(false); // not stale yet
       await sleep(staleMs * 2);
       expect(await race()).toBe(1);
+      // The cleanup below finds processes by the file each agent writes, so the last one must exist.
+      await vi.waitFor(() => expect(agents()).toHaveLength(3), 5_000);
     } finally {
-      for (const { pid, ppid } of agents()) {
-        for (const p of [pid, ppid]) {
-          try {
-            process.kill(p, "SIGKILL");
-          } catch {
-            /* already exited */
-          }
+      // Supervisor first: one that outlives its agent logs the exit into lockDir.
+      const started = agents().flatMap(({ pid, ppid }) => [ppid, pid]);
+      for (const p of started) {
+        try {
+          process.kill(p, "SIGKILL");
+        } catch {
+          /* already exited */
         }
       }
+      // afterEach removes lockDir, which fails while a process still writes there.
+      await vi.waitFor(() => expect(started.filter(alive)).toEqual([]), 5_000);
     }
   }, 30_000);
 });
