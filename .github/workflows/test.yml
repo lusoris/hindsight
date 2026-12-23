@@ -348,6 +348,8 @@ jobs:
             - 'scripts/vitest/**'
           ci:
             - '.github/**'
+            # Nearly every Python job sets up the version this file names.
+            - '.python-version'
 
   # Fail fast if any hindsight-integrations/*/package-lock.json was regenerated
   # from the monorepo root and ended up symlinked at a workspace path instead
@@ -743,7 +745,7 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
       with:
-        python-version: '3.11'
+        python-version-file: ".python-version"
 
     - name: Install pytest
       run: pip install pytest
@@ -795,7 +797,7 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
       with:
-        python-version: '3.11'
+        python-version-file: ".python-version"
 
     - name: Install pytest
       run: pip install pytest
@@ -3843,11 +3845,19 @@ jobs:
         enable-cache: true
         prune-cache: false
 
+    # Dify runs the plugin on the version its manifest names. Read it from there: a number
+    # written here gets moved by Renovate, and the tests then run on another Python.
+    - name: Read the Python version of the plugin
+      id: runner
+      working-directory: ./hindsight-integrations/dify
+      run: |
+        version="$(yq -e '.meta.runner.version | select(. != "")' manifest.yaml)"
+        echo "python-version=$version" >> "$GITHUB_OUTPUT"
+
     - name: Set up Python
       uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
       with:
-        # Dify plugin runtime targets Python 3.12 (see manifest.yaml)
-        python-version: '3.12'
+        python-version: ${{ steps.runner.outputs.python-version }}
 
     - name: Install dependencies
       working-directory: ./hindsight-integrations/dify

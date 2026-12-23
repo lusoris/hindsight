@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
+from pydantic import BaseModel, Field
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -38,6 +40,32 @@ def _unchecked_settings(config: dict) -> list[str]:
             if not (key == "description" or key.startswith("match") or (key == "enabled" and value is False))
         ]
     return found
+
+
+class _StepInputs(BaseModel):
+    python_version: str | float | None = Field(default=None, alias="python-version")
+
+
+class _Step(BaseModel):
+    inputs: _StepInputs | None = Field(default=None, alias="with")
+
+    def writes_out_python_version(self) -> bool:
+        """Tell a number from an expression, which gets its value from somewhere else."""
+        version = self.inputs.python_version if self.inputs else None
+        return version is not None and not str(version).startswith("${{")
+
+
+class _Job(BaseModel):
+    steps: list[_Step] = []  # a job that calls a reusable workflow has none
+
+
+class _Workflow(BaseModel):
+    jobs: dict[str, _Job]
+
+
+def _literal_python_versions(workflow: _Workflow) -> list[str]:
+    """Name each job with a step that is given a written-out Python version; Renovate moves such a number."""
+    return [name for name, job in workflow.jobs.items() if any(step.writes_out_python_version() for step in job.steps)]
 
 
 def test_no_workspace_member_has_overrides() -> None:
@@ -105,3 +133,27 @@ def test_tar_majors_are_disabled_where_tar_is_overridden() -> None:
             "enabled": False,
         }
     ]
+
+
+def test_no_job_writes_out_its_python_version() -> None:
+    """Use python-version-file, or read the version from the file that decides it."""
+    paths = sorted((ROOT / ".github" / "workflows").glob("*.y*ml"))
+    assert paths
+    found = {
+        path.name: _literal_python_versions(_Workflow.model_validate(yaml.safe_load(path.read_bytes())))
+        for path in paths
+    }
+    assert {name: jobs for name, jobs in found.items() if jobs} == {}
+
+
+def test_a_written_out_python_version_is_named() -> None:
+    """Quoted and unquoted numbers are named; an expression and a version file are not."""
+    inputs = {
+        "quoted": {"python-version": "3.12"},
+        "unquoted": {"python-version": 3.12},
+        "expression": {"python-version": "${{ matrix.python-version }}"},
+        "file": {"python-version-file": ".python-version"},
+    }
+    jobs = {name: {"steps": [{"run": "true"}, {"with": value}]} for name, value in inputs.items()}
+    workflow = _Workflow.model_validate({"jobs": jobs | {"reusable": {"uses": "a/b"}}})
+    assert _literal_python_versions(workflow) == ["quoted", "unquoted"]
