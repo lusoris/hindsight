@@ -699,6 +699,23 @@ def test_the_check_leaves_the_index_unchanged(repo: Path, monkeypatch: pytest.Mo
     assert index.read_bytes() == before
 
 
+@pytest.mark.parametrize("name", ["plain", '"quoted": a\\b\n'])
+def test_the_check_writes_no_objects_into_the_repository(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """A read-only object store must not stop the check, so the tree it builds goes elsewhere."""
+    repo = repo.replace(repo.parent / name)
+    monkeypatch.chdir(repo)
+    _exceptions(repo)
+    subprocess.run(["git", "add", "osv-scanner.toml", "uv.lock"], check=True)
+    before = subprocess.run(["git", "count-objects", "-v"], check=True, capture_output=True, text=True).stdout
+    run = _run_discovery()
+    assert run.returncode == 0, run.stderr
+    assert "1 files, 0 errors" in run.stdout
+    after = subprocess.run(["git", "count-objects", "-v"], check=True, capture_output=True, text=True).stdout
+    assert after == before
+
+
 @pytest.mark.parametrize("alternate", [False, True], ids=["default", "alternate"])
 def test_discovery_from_outside_worktree(repo: Path, monkeypatch: pytest.MonkeyPatch, alternate: bool) -> None:
     """Use the explicit worktree once, even when the hook also supplies an index."""

@@ -131,14 +131,26 @@ select_index() {
 # Write out what the next commit of a worktree would contain. git builds that
 # tree itself, so files announced with "git add -N" are missing from it whatever
 # their other index flags say, and nothing on disk can stand in for staged
-# content. A copy of the index keeps the original unlocked and unchanged.
+# content. A copy of the index keeps the original unlocked and unchanged, and a
+# temporary object store that only reads from the repository's own one takes the
+# new tree, so a read-only repository can be checked too.
 args=("$checker")
+objects=$tmp/objects
+mkdir -p "$objects/info"
 add_tree() {
-    local tree listing=$tmp/tree-${#args[@]} blobs=$tmp/blobs-${#args[@]}
+    local tree store listing=$tmp/tree-${#args[@]} blobs=$tmp/blobs-${#args[@]}
     select_index "$1"
+    git --git-dir="$git_dir" rev-parse --path-format=absolute --git-path objects |
+        resolve_git_path > "$tmp/store"
+    IFS= read -r -d '' store < "$tmp/store"
+    # Git reads a quoted line with C escapes, so any directory name fits.
+    store=${store//\\/\\\\}
+    store=${store//\"/\\\"}
+    printf '"%s"\n' "${store//$'\n'/\\n}" > "$objects/info/alternates"
     if ! cp -- "$index" "$tmp/index" ||
-        ! tree=$(GIT_INDEX_FILE=$tmp/index git --git-dir="$git_dir" write-tree) ||
-        ! git --git-dir="$git_dir" ls-tree -r -z --full-tree "$tree" > "$listing" ||
+        ! tree=$(GIT_INDEX_FILE=$tmp/index GIT_OBJECT_DIRECTORY=$objects \
+            git --git-dir="$git_dir" write-tree) ||
+        ! GIT_OBJECT_DIRECTORY=$objects git --git-dir="$git_dir" ls-tree -r -z --full-tree "$tree" > "$listing" ||
         ! "$python" "$checker" --needed-blobs "$listing" > "$tmp/ids" ||
         ! git --git-dir="$git_dir" cat-file --batch < "$tmp/ids" > "$blobs"; then
         echo "check-osv-config: cannot list tracked Evidence: paths in $1" >&2
