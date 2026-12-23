@@ -32,9 +32,10 @@ fi
 
 if [[ $# -gt 0 && $1 != --files ]]; then
     # --no-renames lists a renamed file under both names. pipefail turns a
-    # failed diff into a failed check instead of an empty, passing list.
+    # failed diff into a failed check instead of an empty, passing list. -z keeps
+    # git from quoting unusual names, which the gate's pattern would not match.
     cd "$(git rev-parse --show-toplevel)"
-    git diff --no-renames --name-only "$1...${2:-HEAD}" | "$python" "$checker" --changed
+    git diff --no-renames --name-only -z "$1...${2:-HEAD}" | "$python" "$checker" --changed
     exit
 fi
 
@@ -135,6 +136,7 @@ select_index() {
 # temporary object store that only reads from the repository's own one takes the
 # new tree, so a read-only repository can be checked too. With a split index git
 # would still put a new shared part next to the original one, so that is off here.
+# What stays is the refreshed timestamp of that original, as after any git read.
 args=("$checker")
 objects=$tmp/objects
 mkdir -p "$objects/info"

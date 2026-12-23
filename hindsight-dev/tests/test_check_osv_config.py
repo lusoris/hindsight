@@ -686,6 +686,23 @@ def test_discovery_refuses_a_config_link_the_label_gate_cannot_follow(
     assert "symlink to exceptions.toml does not lead to a tracked osv-scanner.toml" in run.stderr
 
 
+@pytest.mark.parametrize("directory", ["plain", "h\u00e4", 'quote"', "tab\t", "line\n"])
+def test_the_label_gate_sees_a_config_in_any_directory(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, directory: str
+) -> None:
+    """Git quotes unusual names in a plain listing, and a quoted path escapes the gate's pattern."""
+    monkeypatch.chdir(repo)
+    monkeypatch.delenv("OSV_EXCEPTION_APPROVED", raising=False)
+    _committed_worktree(repo, linked=False)
+    (repo / directory).mkdir()
+    _exceptions(repo / directory)
+    subprocess.run(["git", "add", "."], check=True)
+    _committed_worktree(repo, linked=False)
+    run = subprocess.run(["bash", REPO_ROOT / "scripts/check-osv-config.sh", "HEAD~1"], capture_output=True, text=True)
+    assert run.returncode == 1, run.stdout
+    assert "osv-scanner.toml: changed without the osv-exception label" in run.stderr
+
+
 def test_the_check_leaves_the_index_unchanged(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The index is read through a copy, also while a commit holds its lock."""
     monkeypatch.chdir(repo)

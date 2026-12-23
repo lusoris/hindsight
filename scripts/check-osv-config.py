@@ -40,7 +40,7 @@ Other API failures and exceeding the lookup limit fail the check. CI runs it
 (scripts/check-osv-config.sh with CHECK_OSV_API=1). Local hooks run offline.
 
 With --changed it instead reads the paths a pull request changes from stdin,
-one per line, and fails when any of them is an exception file or part of this
+NUL-separated, and fails when any of them is an exception file or part of this
 gate, unless OSV_EXCEPTION_APPROVED=1. The osv-exception-approval workflow sets
 that only when the pull request carries the osv-exception label, which needs
 triage or write access to apply, so the author of a pull request cannot add an
@@ -52,7 +52,7 @@ scripts/check-osv-config.sh builds the file lists from git.
 
 usage: check-osv-config.sh [--files FILE...]
        check-osv-config.py [--osv-api] --tree ROOT LIST BLOBS (--staged | FILE...)
-       git diff --name-only BASE HEAD | check-osv-config.py --changed
+       git diff --name-only -z BASE HEAD | check-osv-config.py --changed
 """
 
 from __future__ import annotations
@@ -524,7 +524,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--needed-blobs", type=Path, metavar="LIST", help="print the blob ids to read for a listing")
     parser.add_argument("--tree", nargs=3, action="append", default=[], type=Path, metavar=("ROOT", "LIST", "BLOBS"))
     parser.add_argument("--staged", action="store_true", help="check every exception file of the given trees")
-    parser.add_argument("--changed", action="store_true", help="gate paths read from stdin")
+    parser.add_argument("--changed", action="store_true", help="gate NUL-separated paths read from stdin")
     parser.add_argument("--osv-api", action="store_true", help="check each trigger against OSV's fixed versions")
     args = parser.parse_args()
     if args.changed and args.files:
@@ -571,7 +571,7 @@ def main() -> int:
     """Handle the change gate, root discovery and validation modes of the wrapper."""
     args = parse_args()
     if args.changed:
-        return check_changed([line for line in sys.stdin.read().splitlines() if line])
+        return check_changed([os.fsdecode(path) for path in sys.stdin.buffer.read().split(b"\0") if path])
     if args.needed_blobs:
         print_needed_blobs(args.needed_blobs)
         return 0

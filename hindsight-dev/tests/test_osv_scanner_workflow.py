@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -52,27 +51,49 @@ class ScanStep(_Strict):
     condition: str | None = Field(default=None, alias="if")
 
 
-@dataclass(frozen=True)
-class ScanJob:
-    """The three steps of the scan job that decide what gets reported."""
+class CheckoutInputs(_Strict):
+    """Inputs of the checkout action."""
 
-    check: CheckStep
-    normal: ScanStep
-    unfiltered: ScanStep
+    persist_credentials: bool = Field(alias="persist-credentials")
+
+
+class CheckoutStep(_Strict):
+    """The step that checks out the repository."""
+
+    uses: str
+    inputs: CheckoutInputs = Field(alias="with")
+
+
+class ScanJob(_Strict):
+    """The scan job with its steps in the order they run; another step or order fails the parse."""
+
+    runs_on: str = Field(alias="runs-on")
+    steps: tuple[CheckoutStep, CheckStep, ScanStep, ScanStep]
+
+
+class Jobs(_Strict):
+    """The jobs of the workflow."""
+
+    scan: ScanJob
+
+
+class Workflow(BaseModel):
+    """The part of the workflow under test."""
+
+    jobs: Jobs
 
 
 def _scan_job(workflow: str) -> ScanJob:
-    """Parse the steps under test; an unexpected or repeated key and a repeated step name fail here."""
-    job = _UniqueKeyLoader(workflow).get_single_data()["jobs"]["scan"]
-    assert "continue-on-error" not in job and "if" not in job
-    named = [step for step in job["steps"] if "name" in step]
-    steps = {step["name"]: step for step in named}
-    assert len(steps) == len(named), "repeated step name"
-    return ScanJob(
-        check=CheckStep.model_validate(steps["Check exception files"]),
-        normal=ScanStep.model_validate(steps["Scan lockfiles"]),
-        unfiltered=ScanStep.model_validate(steps["Scan lockfiles without exceptions"]),
-    )
+    """Parse the scan job; an unexpected or repeated key and any other list of steps fail here."""
+    job = Workflow.model_validate(_UniqueKeyLoader(workflow).get_single_data()).jobs.scan
+    _, check, normal, unfiltered = job.steps
+    # The check has to run first: the last step reads its outcome.
+    assert [check.name, normal.name, unfiltered.name] == [
+        "Check exception files",
+        "Scan lockfiles",
+        "Scan lockfiles without exceptions",
+    ]
+    return job
 
 
 def test_a_failed_exception_check_still_reports_all_lockfile_findings() -> None:
@@ -83,29 +104,33 @@ def test_a_failed_exception_check_still_reports_all_lockfile_findings() -> None:
     fails because the check step failed.
     """
     job = _scan_job(WORKFLOW_PATH.read_text(encoding="utf-8"))
+    _, check, normal, unfiltered = job.steps
     # The whole command is compared, so "|| true" shows up.
-    assert job.check.id == "exceptions"
-    assert job.check.run == "scripts/check-osv-config.sh"
-    assert job.check.env == {"CHECK_OSV_API": "1"}
-    assert job.normal.condition is None
-    assert job.unfiltered.condition == "${{ failure() && steps.exceptions.outcome == 'failure' }}"
-    assert job.normal.uses == job.unfiltered.uses
-    assert job.normal.inputs.scan_args.split() == ["--recursive", "./"]
-    assert job.unfiltered.inputs.scan_args.split() == ["--config=/dev/null", "--recursive", "./"]
+    assert check.id == "exceptions"
+    assert check.run == "scripts/check-osv-config.sh"
+    assert check.env == {"CHECK_OSV_API": "1"}
+    assert normal.condition is None
+    assert unfiltered.condition == "${{ failure() && steps.exceptions.outcome == 'failure' }}"
+    assert normal.uses == unfiltered.uses
+    assert normal.inputs.scan_args.split() == ["--recursive", "./"]
+    assert unfiltered.inputs.scan_args.split() == ["--config=/dev/null", "--recursive", "./"]
 
 
-@pytest.mark.parametrize(
-    ("line", "message"),
-    [
-        ("        run: scripts/check-osv-config.sh || true\n", "repeated key"),
-        ("      - name: Check exception files\n        run: 'true'\n", "repeated step name"),
-    ],
-)
-def test_a_repeated_key_or_step_is_refused(line: str, message: str) -> None:
-    """An earlier duplicate would otherwise be hidden by the last one, which is the one checked."""
-    step = "      - name: Check exception files\n"
+def test_a_repeated_key_is_refused() -> None:
+    """The last value would otherwise hide the one before it."""
+    line = "        run: scripts/check-osv-config.sh\n"
     workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
-    assert workflow.count(step) == 1
-    planted = line + step if line.startswith("      - ") else step + line
-    with pytest.raises(AssertionError, match=message):
-        _scan_job(workflow.replace(step, planted))
+    assert workflow.count(line) == 1
+    with pytest.raises(AssertionError, match="repeated key"):
+        _scan_job(workflow.replace(line, "        run: 'true'\n" + line))
+
+
+@pytest.mark.parametrize("order", [(1, 1, 2, 3), (2, 1, 3), (3, 1, 2), (1, 3, 2), (1, 2)])
+def test_a_repeated_moved_or_missing_step_is_refused(order: tuple[int, ...]) -> None:
+    """Every step has a wanted place: a step that runs before the check cannot read its outcome."""
+    marker = "      - name: "
+    parts = WORKFLOW_PATH.read_text(encoding="utf-8").split(marker)
+    assert len(parts) == 4
+    # Each part ends with the comment of the next step, which YAML ignores.
+    with pytest.raises((AssertionError, ValueError)):
+        _scan_job(parts[0] + "".join(marker + parts[number] for number in order))
