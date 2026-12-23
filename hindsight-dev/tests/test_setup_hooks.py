@@ -1,4 +1,4 @@
-"""Hook setup must keep each checkout usable after a linked worktree is removed."""
+"""Hook setup must survive the removal of a linked worktree, and the pre-push hook must check docstrings."""
 
 import os
 import shutil
@@ -9,6 +9,8 @@ import pytest
 
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
 HOOK_MESSAGE = "setup-hooks regression hook"
+UNDOCUMENTED = "def _helper(value):\n    return value or None\n"
+DOCUMENTED = 'def _helper(value):\n    """Return value, or None when it is empty."""\n    return value or None\n'
 
 
 def _git(cwd: Path, env: dict[str, str], *args: str) -> subprocess.CompletedProcess[str]:
@@ -113,3 +115,126 @@ def test_setup_from_main_checkout(tmp_path: Path, subdirectory: str) -> None:
     assert _git(root, env, "config", "--get", "core.hooksPath").stdout.strip() == ".githooks"
     assert _git(linked, env, "config", "--get", "core.hooksPath").stdout.strip() == ".githooks"
     _assert_hook_blocks_commit(root, env)
+
+
+def _make_push_clone(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+    """Make a clone with the real hook and one pushed commit; its PATH has git and bash but no praetorctl."""
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    for name in ("git", "bash", "cat"):
+        found = shutil.which(name)
+        assert found, name
+        (tools / name).symlink_to(found)
+    env = {
+        **{key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
+        "PATH": str(tools),
+        "HOME": str(tmp_path),
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    clone = tmp_path / "clone"
+    _git(tmp_path, env, "init", "--quiet", "--bare", "--initial-branch=main", "remote.git")
+    _git(tmp_path, env, "init", "--quiet", "--initial-branch=main", "clone")
+    _git(clone, env, "config", "user.name", "Hook Test")
+    _git(clone, env, "config", "user.email", "hook-test@example.invalid")
+    _git(clone, env, "remote", "add", "origin", "../remote.git")
+    _git(clone, env, "commit", "--quiet", "--allow-empty", "-m", "Seed")
+    _git(clone, env, "push", "--quiet", "origin", "main")
+    _git(clone, env, "remote", "set-head", "origin", "main")
+    hooks = clone / ".githooks"
+    hooks.mkdir()
+    # copy2 keeps the mode: git ignores a hook that is not executable.
+    shutil.copy2(SOURCE_ROOT / ".githooks/pre-push", hooks / "pre-push")
+    _git(clone, env, "config", "core.hooksPath", ".githooks")
+    _git(clone, env, "checkout", "--quiet", "-b", "topic")
+    return clone, env
+
+
+def _commit(clone: Path, env: dict[str, str], source: str) -> str:
+    """Commit source as the topic branch's change and return the commit id."""
+    (clone / "module.py").write_text(source, encoding="utf-8")
+    _git(clone, env, "add", "module.py")
+    _git(clone, env, "commit", "--quiet", "-m", "Change module")
+    return _git(clone, env, "rev-parse", "HEAD").stdout.strip()
+
+
+def _remote_heads(clone: Path, env: dict[str, str]) -> list[str]:
+    """List the branches on the remote; "topic" is among them once its push went through."""
+    lines = _git(clone, env, "ls-remote", "--heads", "origin").stdout.splitlines()
+    return [line.split("\t")[1].removeprefix("refs/heads/") for line in lines]
+
+
+def _push(clone: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """Push the topic branch and return the finished process, whatever its exit code."""
+    return subprocess.run(
+        ["git", "push", "origin", "topic"],
+        cwd=clone,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+
+
+@pytest.mark.parametrize("status", [0, 1])
+def test_the_check_decides_the_push(tmp_path: Path, status: int) -> None:
+    """The hook hands the pushed refs to praetorctl, and a failing check stops the push."""
+    clone, env = _make_push_clone(tmp_path)
+    stub = tmp_path / "bin/praetorctl"
+    stub.write_text(f'#!/bin/bash\n{{ echo "$@"; cat; }} >"$HOME/call"\nexit {status}\n', encoding="utf-8")
+    stub.chmod(0o755)
+    head = _commit(clone, env, UNDOCUMENTED)
+    result = _push(clone, env)
+    arguments, refs = (tmp_path / "call").read_text(encoding="utf-8").splitlines()
+    assert arguments == "docstrings check --pre-push"
+    assert refs.split()[:3] == ["refs/heads/topic", head, "refs/heads/topic"]
+    assert result.returncode == status, result.stderr
+    assert _remote_heads(clone, env) == (["main"] if status else ["main", "topic"])
+
+
+@pytest.mark.parametrize("merged", ["", "upstream", "landed"])
+def test_an_upstream_merge_is_named_and_not_checked(tmp_path: Path, merged: str) -> None:
+    """Only a push that brings in upstream commits skips the check, not one after they landed on main."""
+    clone, env = _make_push_clone(tmp_path)
+    stub = tmp_path / "bin/praetorctl"
+    stub.write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
+    stub.chmod(0o755)
+    upstream = _commit(clone, env, UNDOCUMENTED)
+    _git(clone, env, "update-ref", "refs/remotes/upstream/main", upstream)
+    if merged == "landed":
+        _git(clone, env, "update-ref", "refs/remotes/origin/main", upstream)
+    if not merged:
+        _git(clone, env, "reset", "--quiet", "--hard", "origin/main")
+    _commit(clone, env, DOCUMENTED)
+    result = _push(clone, env)
+    assert result.stderr.count("the push merges upstream commits") == (1 if merged == "upstream" else 0)
+    assert _remote_heads(clone, env) == (["main", "topic"] if merged == "upstream" else ["main"])
+
+
+def test_a_missing_tool_is_named_and_does_not_block(tmp_path: Path) -> None:
+    """Contributors without praetorctl can push, and the hook says that nothing was checked."""
+    clone, env = _make_push_clone(tmp_path)
+    _commit(clone, env, UNDOCUMENTED)
+    result = _push(clone, env)
+    assert result.returncode == 0, result.stderr
+    assert "docstring coverage NOT checked: praetorctl is not installed" in result.stderr
+    assert _remote_heads(clone, env) == ["main", "topic"]
+
+
+# Without praetorctl the list is empty, and pytest reports the test as skipped.
+@pytest.mark.parametrize(
+    ("source", "status"), [(UNDOCUMENTED, 1), (DOCUMENTED, 0)] if shutil.which("praetorctl") else []
+)
+def test_the_real_check_refuses_an_undocumented_private_function(tmp_path: Path, source: str, status: int) -> None:
+    """With the real tool, an undocumented private helper stops the push and its name is reported."""
+    clone, env = _make_push_clone(tmp_path)
+    found = shutil.which("praetorctl")
+    assert found
+    (tmp_path / "bin/praetorctl").symlink_to(found)
+    _commit(clone, env, source)
+    result = _push(clone, env)
+    output = result.stdout + result.stderr
+    assert result.returncode == status, output
+    assert _remote_heads(clone, env) == (["main"] if status else ["main", "topic"])
+    assert output.count("_helper") >= status

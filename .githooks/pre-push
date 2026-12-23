@@ -1,0 +1,27 @@
+#!/bin/bash
+# Pre-push hook - checks docstring coverage of the functions each push touches.
+#
+# CodeRabbit warns on a pull request when fewer than 80% of the touched functions have a docstring, and that
+# warning blocks landing. praetorctl counts the same functions before the push. ruff cannot: its D rules skip
+# private functions and give no percentage.
+
+set -e
+
+if ! command -v praetorctl >/dev/null 2>&1; then
+    echo "[hook] docstring coverage NOT checked: praetorctl is not installed; CodeRabbit checks it on the pull request" >&2
+    exit 0
+fi
+
+# git passes the pushed refs on stdin.
+refs=$(cat)
+
+# An upstream merge brings in functions this fork did not write, and most pushes of one would fail on them.
+while read -r _ head _; do
+    if base=$(git merge-base upstream/main "$head" 2>/dev/null) &&
+        [[ -n $(git rev-list -n 1 "$base" --not origin/main) ]]; then
+        echo "[hook] docstring coverage NOT checked: the push merges upstream commits that origin/main does not have" >&2
+        exit 0
+    fi
+done <<<"$refs"
+
+exec praetorctl docstrings check --pre-push <<<"$refs"
