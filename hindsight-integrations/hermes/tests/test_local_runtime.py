@@ -547,6 +547,23 @@ def test_a_ui_port_behind_a_byte_order_mark_is_used(registering_manager: DaemonE
         assert path.read_text(encoding="utf-8").count("HINDSIGHT_EMBED_CP_PORT=9555\n") == 2
 
 
+def test_a_byte_order_mark_added_during_the_start_hides_no_port(
+    monkeypatch: pytest.MonkeyPatch, registering_manager: DaemonEmbedManager
+) -> None:
+    """An editor can save the file while the daemon starts, after hidden settings were repeated."""
+    path = _profile_env("HINDSIGHT_API_PORT=9100\n")
+
+    def launch(config: dict[str, str], profile: str) -> bool:
+        """Register the port that was read before the launch, as hindsight-embed does; the save falls in between."""
+        path.write_text("\ufeffHINDSIGHT_API_PORT=9100\n", encoding="utf-8")
+        registering_manager._register_profile(profile, 9100, config)
+        return True
+
+    monkeypatch.setattr(registering_manager, "ensure_running", launch)
+    assert embedded._start_daemon(_REGISTER_CONFIG, "hermes") == "http://127.0.0.1:9100"
+    assert path.read_text(encoding="utf-8") == "\ufeffHINDSIGHT_API_PORT=9100\nHINDSIGHT_API_PORT=9100\n"
+
+
 @pytest.mark.parametrize("port", ["", "auto"])
 def test_an_unusable_saved_port_is_replaced(registering_manager: DaemonEmbedManager, port: str) -> None:
     """hindsight-embed ignores such a port and allocates one, which the next start must find."""
