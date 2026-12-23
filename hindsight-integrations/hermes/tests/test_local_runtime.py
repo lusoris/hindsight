@@ -538,6 +538,15 @@ def test_a_version_behind_a_byte_order_mark_is_used(
         assert path.read_text(encoding="utf-8") == f"\ufeff{key}=9.8.7\nHINDSIGHT_API_PORT=9100\n{key}=9.8.7\n"
 
 
+def test_a_ui_port_behind_a_byte_order_mark_is_used(registering_manager: DaemonEmbedManager) -> None:
+    """The port of the control plane comes from the file alone as well."""
+    path = _profile_env("\ufeffHINDSIGHT_EMBED_CP_PORT=9555\nHINDSIGHT_API_PORT=9100\n")
+    for _ in range(2):
+        embedded._start_daemon(_REGISTER_CONFIG, "hermes")
+        assert registering_manager._profile_manager.resolve_profile_paths("hermes").ui_port == 9555
+        assert path.read_text(encoding="utf-8").count("HINDSIGHT_EMBED_CP_PORT=9555\n") == 2
+
+
 @pytest.mark.parametrize("port", ["", "auto"])
 def test_an_unusable_saved_port_is_replaced(registering_manager: DaemonEmbedManager, port: str) -> None:
     """hindsight-embed ignores such a port and allocates one, which the next start must find."""
