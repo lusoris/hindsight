@@ -3,6 +3,7 @@ import path from "node:path";
 
 export default defineConfig({
   test: {
+    setupFiles: ["../../scripts/vitest/exit-with-parent.mjs"],
     include: ["tests/**/*.spec.ts"],
     environment: "node",
     globals: false,
