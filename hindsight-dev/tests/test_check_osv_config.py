@@ -301,6 +301,7 @@ def test_evidence_symlink_follows_its_staged_target(repo: Path, staged: str, on_
         ("source.py/../source.py", False),
         ("source.py/", False),
         ("../repo/source.py", False),
+        ("/source.py", False),
     ],
 )
 def test_staged_symlinks_resolve_as_in_a_checkout(repo: Path, target: str, valid: bool) -> None:
@@ -622,6 +623,40 @@ def test_discovery_needs_a_staged_lockfile(repo: Path, monkeypatch: pytest.Monke
     subprocess.run(["git", "add", "osv-scanner.toml"], check=True)
     run = _run_discovery()
     assert run.returncode == 1 and "no lockfile" in run.stderr
+
+
+@pytest.mark.parametrize("target,valid", [("nested/real.lock", True), ("missing.lock", False), ("nested", False)])
+def test_discovery_follows_a_staged_lockfile_link(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, target: str, valid: bool
+) -> None:
+    """A link counts as a lockfile only when a checkout would find a file behind it."""
+    monkeypatch.chdir(repo)
+    _exceptions(repo)
+    (repo / "uv.lock").unlink()
+    (repo / "uv.lock").symlink_to(target)
+    (repo / "nested/real.lock").touch()
+    subprocess.run(["git", "add", "osv-scanner.toml", "uv.lock", "nested/real.lock"], check=True)
+    # The staged tree decides, so a target missing only on disk still counts.
+    (repo / "nested/real.lock").unlink()
+    run = _run_discovery()
+    assert run.returncode == (0 if valid else 1), run.stdout + run.stderr
+    assert ("no lockfile" in run.stderr) == (not valid)
+
+
+def test_discovery_refuses_a_config_link_the_label_gate_cannot_follow(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The gate matches file names, so exceptions under another name would escape the label."""
+    monkeypatch.chdir(repo)
+    monkeypatch.delenv("OSV_EXCEPTION_APPROVED", raising=False)
+    _exceptions(repo).replace(repo / "exceptions.toml")
+    (repo / "osv-scanner.toml").symlink_to("exceptions.toml")
+    subprocess.run(["git", "add", "exceptions.toml", "osv-scanner.toml", "uv.lock"], check=True)
+    assert check_mod.check_changed(["exceptions.toml"]) == 0
+    assert check_mod.check_changed(["osv-scanner.toml"]) == 1
+    run = _run_discovery()
+    assert run.returncode == 1, run.stdout
+    assert "symlink to exceptions.toml does not lead to a tracked osv-scanner.toml" in run.stderr
 
 
 def test_the_check_leaves_the_index_unchanged(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:

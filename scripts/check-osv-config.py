@@ -296,8 +296,21 @@ class Config:
         return tomllib.loads(self.content.decode("utf-8"))
 
 
-def staged_configs(root: Path, tree: StagedTree) -> tuple[list[Config], list[str]]:
+@dataclass(frozen=True)
+class StagedConfigs:
     """Every exception file of a tree, and an error for each link that leads to none."""
+
+    configs: list[Config]
+    errors: list[str]
+
+
+def staged_configs(root: Path, tree: StagedTree) -> StagedConfigs:
+    """Collect the exception files of a tree.
+
+    A link has to lead to a file that is itself named osv-scanner.toml. The label gate
+    (GATED) matches paths by that name, so exceptions kept under another name could
+    change later without the osv-exception label.
+    """
     configs: list[Config] = []
     errors: list[str] = []
     for path in sorted(path for path in tree.files if path.name == CONFIG_NAME):
@@ -305,12 +318,13 @@ def staged_configs(root: Path, tree: StagedTree) -> tuple[list[Config], list[str
         if target not in tree.configs:
             errors.append(
                 f"{path}: symlink to {tree.links[path]} does not lead to a tracked {CONFIG_NAME}"
-                f" in the repository being checked ({root})"
+                f" in the repository being checked ({root}); the osv-exception label gate"
+                f" only sees changes to files of that name"
             )
             continue
-        has_lockfile = any(path.parent / name in tree.files for name in LOCKFILES)
+        has_lockfile = any(tree.resolve(str(path.parent / name)) in tree.files for name in LOCKFILES)
         configs.append(Config(path, root, tree.configs[target], has_lockfile))
-    return configs, errors
+    return StagedConfigs(configs, errors)
 
 
 def check_entry(entry: dict, where: str, tree: StagedTree) -> list[str]:
@@ -543,9 +557,9 @@ def validate(args: argparse.Namespace) -> int:
     errors: list[str] = []
     if args.staged:
         for root, tree in trees.items():
-            found, problems = staged_configs(root, tree)
-            configs += found
-            errors += problems
+            staged = staged_configs(root, tree)
+            configs += staged.configs
+            errors += staged.errors
     if not configs and not errors:
         print("check-osv-config: no osv-scanner.toml given", file=sys.stderr)
         return 1

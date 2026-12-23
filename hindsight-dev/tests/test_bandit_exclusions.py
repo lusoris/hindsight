@@ -104,6 +104,7 @@ ALLOWED_ATTRIBUTE_NAMES = {
     "args",
     "call_args_list",
     "chdir",
+    "check_changed",  # test_check_osv_config.py asks the label gate about two paths.
     "check_hostname",
     "check_text",
     "check_triggers",
