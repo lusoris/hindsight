@@ -130,8 +130,8 @@ def test_truncated_index_listing_fails(
     """An incomplete NUL record must never establish that evidence is tracked."""
     path = _exceptions(repo, ("GHSA-a", "Evidence: source.py. Trigger: a fix."))
     listing = repo / "listing"
-    listing.write_bytes(b"source.py")
-    monkeypatch.setattr("sys.argv", [str(CHECKER_PATH), "--tracked", str(repo), str(listing), str(path)])
+    listing.write_bytes(b"100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\tsource.py")
+    monkeypatch.setattr("sys.argv", [str(CHECKER_PATH), "--tree", str(repo), str(listing), os.devnull, str(path)])
     assert check_mod.main() == 1
     assert "cannot list tracked" in capsys.readouterr().err
 
@@ -180,6 +180,8 @@ def test_each_evidence_path_must_exist(repo: Path) -> None:
         "Evidence: source.py without a trigger.",
         "Local use only.Evidence: source.py. Trigger: a fix.",
         "Trigger: a fix. Evidence: source.py. Trigger: another fix.",
+        "Evidence: source.py Trigger: filelock 4.0.9. Trigger: a review.",
+        "Evidence: source.py. Trigger: a review. Trigger: filelock 4.0.9.",
     ],
 )
 def test_malformed_evidence_fails(repo: Path, reason: str) -> None:
@@ -257,6 +259,67 @@ def test_evidence_added_with_intent_only_fails(repo: Path, name: str) -> None:
     assert run.returncode == 0, run.stderr
 
 
+@pytest.mark.parametrize("name", ["planned/new.py", "planned"])
+@pytest.mark.parametrize("state", ["assume-unchanged", "skip-worktree", "deleted"])
+def test_intent_only_evidence_fails_whatever_its_other_state(repo: Path, name: str, state: str) -> None:
+    """Index flags and a missing file hide a git add -N entry from a diff, but not from the commit."""
+    (repo / "planned").mkdir()
+    (repo / "planned" / "new.py").write_text("x = 1\n")
+    subprocess.run(["git", "-C", repo, "add", "-N", "planned/new.py"], check=True)
+    if state == "deleted":
+        (repo / "planned" / "new.py").unlink()
+    else:
+        subprocess.run(["git", "-C", repo, "update-index", f"--{state}", "planned/new.py"], check=True)
+    errors = _check_file(_exceptions(repo / "nested", ("GHSA-a", f"Evidence: {name}. Trigger: a fix.")))
+    assert len(errors) == 1 and f"{name!r} must be a tracked file" in errors[0]
+
+
+@pytest.mark.parametrize("staged,on_disk", [("../outside", "source.py"), ("source.py", "../outside")])
+def test_evidence_symlink_follows_its_staged_target(repo: Path, staged: str, on_disk: str) -> None:
+    """The commit holds the staged link, so changing the link on disk neither helps nor harms."""
+    (repo.parent / "outside").touch()
+    link = repo / "link"
+    link.symlink_to(staged)
+    subprocess.run(["git", "-C", repo, "add", "link"], check=True)
+    link.unlink()
+    link.symlink_to(on_disk)
+    errors = _check_file(_exceptions(repo / "nested", ("GHSA-a", "Evidence: link. Trigger: a fix.")))
+    if staged == "source.py":
+        assert errors == []
+    else:
+        assert len(errors) == 1 and "'link' does not resolve to a file or directory in the repository" in errors[0]
+
+
+@pytest.mark.parametrize(
+    "target,valid",
+    [
+        ("nested/../source.py", True),
+        ("./nested/", True),
+        ("hop", True),
+        ("link", False),
+        ("missing/../source.py", False),
+        ("source.py/../source.py", False),
+        ("source.py/", False),
+        ("../repo/source.py", False),
+    ],
+)
+def test_staged_symlinks_resolve_as_in_a_checkout(repo: Path, target: str, valid: bool) -> None:
+    """Loops, exits and lookups below a file or a missing directory fail, as they do on disk."""
+    (repo / "link").symlink_to(target)
+    (repo / "hop").symlink_to("nested/data.py")
+    subprocess.run(["git", "-C", repo, "add", "link", "hop"], check=True)
+    # "../repo" only resolves while the checkout keeps that name; everything else must match the disk.
+    assert (repo / "link").exists() == (valid or target.startswith("../"))
+    errors = _check_file(_exceptions(repo / "nested", ("GHSA-a", "Evidence: link. Trigger: a fix.")))
+    assert (errors == []) == valid, errors
+
+
+def test_staged_evidence_missing_on_disk_counts(repo: Path) -> None:
+    """A clean checkout of the commit has the file, so its absence here is no reason to refuse."""
+    (repo / "source.py").unlink()
+    assert _check_file(_exceptions(repo / "nested", ("GHSA-a", "Evidence: source.py. Trigger: a fix."))) == []
+
+
 def test_changed_and_empty_staged_evidence_still_counts(repo: Path) -> None:
     """Only intent-to-add entries are dropped, not staged files that differ on disk or are empty."""
     (repo / "source.py").write_text("changed = True\n")
@@ -319,7 +382,7 @@ def test_evidence_reads_the_index_once_per_root(repo: Path, monkeypatch: pytest.
     monkeypatch.setenv("GIT_TRACE", "1")
     run = _run_files(*paths)
     assert run.returncode == 0, run.stderr
-    assert run.stderr.count("git ls-files -z") == 1
+    assert run.stderr.count("git ls-tree -r -z") == 1
 
 
 def test_evidence_fails_if_git_cannot_read_the_index(repo: Path) -> None:
@@ -415,7 +478,7 @@ def test_discovery_uses_the_invoking_worktrees_alternate_index(
     _exceptions(repo / "nested", ("GHSA-a", "Evidence: nested/alternate.py. Trigger: a fix."))
     (repo / "nested" / "alternate.py").touch()
     monkeypatch.setenv("GIT_INDEX_FILE", "../alternate-index")
-    subprocess.run(["git", "add", "nested/osv-scanner.toml", "nested/alternate.py"], check=True)
+    subprocess.run(["git", "add", "nested/osv-scanner.toml", "nested/uv.lock", "nested/alternate.py"], check=True)
     assert (repo.parent / "alternate-index").is_file()
     run = subprocess.run(["bash", REPO_ROOT / "scripts/check-osv-config.sh"], capture_output=True, text=True)
     assert run.returncode == 0, run.stderr
@@ -539,6 +602,41 @@ def _run_discovery() -> subprocess.CompletedProcess[str]:
     return subprocess.run(["bash", REPO_ROOT / "scripts/check-osv-config.sh"], env=env, capture_output=True, text=True)
 
 
+@pytest.mark.parametrize("staged_valid", [True, False])
+def test_discovery_checks_the_staged_config(repo: Path, monkeypatch: pytest.MonkeyPatch, staged_valid: bool) -> None:
+    """The commit takes the staged text, so an unstaged fix or fault does not change the result."""
+    monkeypatch.chdir(repo)
+    texts = {True: "Evidence: source.py. Trigger: a fix.", False: "no evidence. Trigger: a fix."}
+    _exceptions(repo, ("GHSA-a", texts[staged_valid]))
+    subprocess.run(["git", "add", "osv-scanner.toml", "uv.lock"], check=True)
+    _exceptions(repo, ("GHSA-a", texts[not staged_valid]))
+    run = _run_discovery()
+    assert run.returncode == (0 if staged_valid else 1), run.stderr
+    assert f"1 files, {0 if staged_valid else 1} errors" in run.stdout
+
+
+def test_discovery_needs_a_staged_lockfile(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An untracked lockfile beside the config would be missing from the commit."""
+    monkeypatch.chdir(repo)
+    _exceptions(repo)
+    subprocess.run(["git", "add", "osv-scanner.toml"], check=True)
+    run = _run_discovery()
+    assert run.returncode == 1 and "no lockfile" in run.stderr
+
+
+def test_the_check_leaves_the_index_unchanged(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The index is read through a copy, also while a commit holds its lock."""
+    monkeypatch.chdir(repo)
+    _exceptions(repo)
+    subprocess.run(["git", "add", "osv-scanner.toml", "uv.lock"], check=True)
+    index = repo / ".git" / "index"
+    before = index.read_bytes()
+    (repo / ".git" / "index.lock").touch()
+    run = _run_discovery()
+    assert run.returncode == 0, run.stderr
+    assert index.read_bytes() == before
+
+
 @pytest.mark.parametrize("alternate", [False, True], ids=["default", "alternate"])
 def test_discovery_from_outside_worktree(repo: Path, monkeypatch: pytest.MonkeyPatch, alternate: bool) -> None:
     """Use the explicit worktree once, even when the hook also supplies an index."""
@@ -548,7 +646,7 @@ def test_discovery_from_outside_worktree(repo: Path, monkeypatch: pytest.MonkeyP
     if alternate:
         monkeypatch.setenv("GIT_INDEX_FILE", str(repo.parent / "alternate-index"))
     _exceptions(repo)
-    subprocess.run(["git", "add", "osv-scanner.toml"], check=True)
+    subprocess.run(["git", "add", "osv-scanner.toml", "uv.lock"], check=True)
     monkeypatch.setenv("GIT_TRACE", "1")
     run = _run_discovery()
     assert run.returncode == 0, run.stderr
@@ -559,7 +657,7 @@ def test_discovery_from_outside_worktree(repo: Path, monkeypatch: pytest.MonkeyP
 def test_discovery_with_only_git_dir_from_subdirectory(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """GIT_DIR alone must not make the hook's subdirectory the discovery root."""
     _exceptions(repo)
-    subprocess.run(["git", "-C", repo, "add", "osv-scanner.toml"], check=True)
+    subprocess.run(["git", "-C", repo, "add", "osv-scanner.toml", "uv.lock"], check=True)
     monkeypatch.chdir(repo / "nested")
     monkeypatch.setenv("GIT_DIR", str(repo / ".git"))
     run = _run_discovery()
@@ -597,10 +695,12 @@ def test_discovered_config_symlink_stays_in_repository(
     """Only explicit file arguments can select a config in a different repository."""
     target = _committed_worktree(repo, linked=foreign)
     link = repo / "osv-scanner.toml"
-    link.symlink_to(_exceptions(target / "nested", ("GHSA-a", "Evidence: source.py. Trigger: a fix.")))
+    config = _exceptions(target / "nested", ("GHSA-a", "Evidence: source.py. Trigger: a fix."))
+    link.symlink_to(config if foreign else config.relative_to(repo))
     (repo / "uv.lock").touch()
     monkeypatch.chdir(repo)
-    subprocess.run(["git", "add", link], check=True)
+    subprocess.run(["git", "-C", target, "add", "nested"], check=True)
+    subprocess.run(["git", "add", link, "uv.lock"], check=True)
     explicit = _run_files(link)
     assert explicit.returncode == 0, explicit.stderr
     run = _run_discovery()
@@ -609,7 +709,7 @@ def test_discovered_config_symlink_stays_in_repository(
         assert str(target) in run.stderr and str(repo) in run.stderr
     else:
         assert run.returncode == 0, run.stderr
-        assert "1 files, 0 errors" in run.stdout
+        assert "2 files, 0 errors" in run.stdout
 
 
 def test_discovery_ignores_a_foreign_index(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -623,7 +723,7 @@ def test_discovery_ignores_a_foreign_index(repo: Path, monkeypatch: pytest.Monke
     _exceptions(other)
     (other / "x").mkdir()
     (other / "x/osv-scanner.toml").write_text("[broken")
-    subprocess.run(["git", "add", "osv-scanner.toml", "x/osv-scanner.toml"], check=True)
+    subprocess.run(["git", "add", "osv-scanner.toml", "uv.lock", "x/osv-scanner.toml"], check=True)
     monkeypatch.delenv("CHECK_OSV_API", raising=False)
     monkeypatch.setenv("GIT_INDEX_FILE", str(repo / ".git/index"))
     run = subprocess.run(["bash", REPO_ROOT / "scripts/check-osv-config.sh"], capture_output=True, text=True)
@@ -741,7 +841,7 @@ class TriggerCheck:
 def _check(path: Path, records: dict[str, dict | None]) -> TriggerCheck:
     """Check triggers using only the supplied advisory records."""
     unchecked: list[str] = []
-    errors = check_mod.check_triggers(path, lambda vid: records[vid], unchecked)
+    errors = check_mod.check_triggers(check_mod.Config.from_disk(path), lambda vid: records[vid], unchecked)
     return TriggerCheck(errors=errors, unchecked=unchecked)
 
 
@@ -910,10 +1010,14 @@ def test_an_id_osv_does_not_serve_is_listed_not_passed_silently(tmp_path: Path) 
 
 
 def _osv_api_args(repo: Path, *configs: Path) -> list[str]:
-    """Supply the fixture's real Git listing while stubbing OSV in this process."""
+    """Supply the fixture's real Git tree while stubbing OSV in this process."""
+    tree = subprocess.run(["git", "-C", repo, "write-tree"], capture_output=True, text=True, check=True).stdout.strip()
     listing = repo / "listing"
-    listing.write_bytes(subprocess.run(["git", "-C", repo, "ls-files", "-z"], capture_output=True, check=True).stdout)
-    return [str(CHECKER_PATH), "--osv-api", "--tracked", str(repo), str(listing), *(str(path) for path in configs)]
+    listing.write_bytes(
+        subprocess.run(["git", "-C", repo, "ls-tree", "-r", "-z", tree], capture_output=True, check=True).stdout
+    )
+    tree_args = ["--tree", str(repo), str(listing), os.devnull]
+    return [str(CHECKER_PATH), "--osv-api", *tree_args, *(str(path) for path in configs)]
 
 
 def test_main_fetches_once_per_id_per_run(

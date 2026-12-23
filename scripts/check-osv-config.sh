@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 # Feed check-osv-config.py the osv-scanner.toml files git knows about.
 #
-#   check-osv-config.sh            check every tracked exception file
-#                                  (CHECK_OSV_API=1: also against OSV)
+#   check-osv-config.sh            check every exception file as staged, so the
+#                                  result is that of a clean checkout of the
+#                                  next commit (CHECK_OSV_API=1: also against
+#                                  OSV)
 #   check-osv-config.sh --files FILE...
-#                                  check specific configs, even across worktrees
+#                                  check specific configs as they are on disk,
+#                                  even across worktrees; the files they name as
+#                                  evidence must still be staged
 #   check-osv-config.sh BASE [HEAD]
 #                                  fail on gated paths HEAD (default: the
 #                                  checkout) changed since its merge base with
@@ -36,13 +40,6 @@ resolve_git_path() {
     "$python" -c 'from pathlib import Path; import os, sys
 path = os.fsdecode(sys.stdin.buffer.read().removesuffix(b"\n"))
 print(Path(path).resolve(), end="\0")'
-}
-
-# Print the NUL-terminated names in the first file that the second does not list.
-drop_names() {
-    "$python" -c 'from pathlib import Path; import sys
-names, dropped = (Path(arg).read_bytes().split(b"\0") for arg in sys.argv[1:])
-sys.stdout.buffer.write(b"".join(name + b"\0" for name in names if name and name not in dropped))' "$1" "$2"
 }
 
 # Capture the invoking Git directory and index before changing directories or
@@ -93,14 +90,8 @@ if [[ -n $hook_index && -z $index_git_dir && -z $hook_git_dir ]]; then
     exit 1
 fi
 
-root=
-selected_root=
 select_index() {
-    local git_dir index
-    if [[ $selected_root == "$1" ]]; then
-        return
-    fi
-    selected_root=$1
+    local git_dir
     unset GIT_INDEX_FILE
     git -C "$1" rev-parse --absolute-git-dir | resolve_git_path > "$tmp/git-dir"
     IFS= read -r -d '' git_dir < "$tmp/git-dir"
@@ -124,43 +115,41 @@ select_index() {
     fi
 }
 
-if [[ $# -eq 0 ]]; then
-    root=$hook_root
-    if [[ -z $root ]]; then
-        git rev-parse --show-toplevel | resolve_git_path > "$tmp/root"
-        IFS= read -r -d '' root < "$tmp/root"
+# Write out what the next commit of a worktree would contain. git builds that
+# tree itself, so files announced with "git add -N" are missing from it whatever
+# their other index flags say, and nothing on disk can stand in for staged
+# content. A copy of the index keeps the original unlocked and unchanged.
+args=("$checker")
+add_tree() {
+    local tree listing=$tmp/tree-${#args[@]} blobs=$tmp/blobs-${#args[@]}
+    select_index "$1"
+    if ! cp -- "$index" "$tmp/index" ||
+        ! tree=$(GIT_INDEX_FILE=$tmp/index git -C "$1" write-tree) ||
+        ! git -C "$1" ls-tree -r -z --full-tree "$tree" > "$listing" ||
+        ! "$python" "$checker" --needed-blobs "$listing" > "$tmp/ids" ||
+        ! git -C "$1" cat-file --batch < "$tmp/ids" > "$blobs"; then
+        echo "check-osv-config: cannot list tracked Evidence: paths in $1" >&2
+        exit 1
     fi
-    cd "$root"
-    select_index "$root"
-    git ls-files -z -- osv-scanner.toml '**/osv-scanner.toml' > "$tmp/configs"
-    while IFS= read -r -d '' file; do
-        set -- "$@" "$file"
-    done < "$tmp/configs"
+    args+=(--tree "$1" "$listing" "$blobs")
+}
+
+if [[ $# -eq 0 ]]; then
+    if [[ -z $hook_root ]]; then
+        git rev-parse --show-toplevel | resolve_git_path > "$tmp/root"
+        IFS= read -r -d '' hook_root < "$tmp/root"
+    fi
+    add_tree "$hook_root"
+    args+=(--staged)
 else
     shift
+    # Use the same nearest-.git rule for discovery and validation. Finish each
+    # listing before invoking the checker so a Git failure cannot pass partial data.
+    "$python" "$checker" --roots -- "$@" > "$tmp/roots"
+    while IFS= read -r -d '' worktree; do
+        add_tree "$worktree"
+    done < "$tmp/roots"
 fi
-
-# Use the same nearest-.git rule for discovery and validation. Finish each
-# listing before invoking the checker so a Git failure cannot pass partial data.
-"$python" "$checker" --roots -- "$@" > "$tmp/roots"
-args=("$checker")
-while IFS= read -r -d '' worktree; do
-    if [[ -n $root && $worktree != "$root" ]]; then
-        echo "check-osv-config: discovered config resolves to $worktree outside the repository being checked ($root)" >&2
-        exit 1
-    fi
-    select_index "$worktree"
-    listing=$tmp/index-${#args[@]}
-    # ls-files also names files marked with "git add -N", which the next commit
-    # will not contain. diff-files reports exactly those as added, so drop them.
-    if ! git -C "$worktree" ls-files -z > "$tmp/index-names" ||
-        ! git -C "$worktree" diff-files --diff-filter=A --name-only -z > "$tmp/intent-to-add" ||
-        ! drop_names "$tmp/index-names" "$tmp/intent-to-add" > "$listing"; then
-        echo "check-osv-config: cannot list tracked Evidence: paths in $worktree" >&2
-        exit 1
-    fi
-    args+=(--tracked "$worktree" "$listing")
-done < "$tmp/roots"
 
 # CI checks advisory triggers too. Bash before 4.4 aborts on an empty
 # "${flags[@]}" under set -u, so expand the optional flag only when set.

@@ -84,12 +84,13 @@ ALLOWED_BUILTINS = {
     "tuple",
 }
 
-# All 108 measured attribute names are needed by the fixtures. Checking every
+# All 112 measured attribute names are needed by the fixtures. Checking every
 # attribute also closes paths through local objects, beyond imported-module roots.
 ALLOWED_ATTRIBUTE_NAMES = {
     "CERT_REQUIRED",
     "CaptureFixture",
     "CompletedProcess",
+    "Config",  # test_check_osv_config.py builds the checker's own data class.
     "MALFORMED_NOSEC",
     "MARKER_RE",
     "MonkeyPatch",
@@ -132,6 +133,7 @@ ALLOWED_ATTRIBUTE_NAMES = {
     "findall",
     "fixed_versions",
     "fixture",
+    "from_disk",  # test_check_osv_config.py loads one exception file by name.
     "get",
     "getresponse",
     "http",
@@ -161,6 +163,7 @@ ALLOWED_ATTRIBUTE_NAMES = {
     "pathsep",
     "quote",
     "raises",
+    "read_bytes",  # test_check_osv_config.py compares the index before and after a check.
     "read_text",
     "readouterr",
     "relative_to",
@@ -191,6 +194,7 @@ ALLOWED_ATTRIBUTE_NAMES = {
     "timedelta",
     "touch",
     "unchecked",
+    "unlink",  # test_check_osv_config.py removes a staged file or link from disk.
     "util",
     "verify_mode",
     "which",
