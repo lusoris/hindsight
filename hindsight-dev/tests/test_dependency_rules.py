@@ -23,9 +23,12 @@ def _settings_that_lift_a_block(config: dict) -> list[str]:
     Renovate appends one rule per advisory after ours. That rule replaces allowedVersions, and it forces
     every key of vulnerabilityAlerts, so enabled: true there overrides enabled: false here. The family
     preset is a separate file and is not read; it does not set the key.
+
+    Rules are reported whichever package they match: a limit or an enabled: true that is harmless today
+    stops being so when an advisory or a blocking rule for that package is added.
     """
-    found = [preset for preset in config["extends"] if preset.startswith(":enableVulnerabilityAlerts")]
-    if "enabled" in config.get("vulnerabilityAlerts", {}):
+    found = [preset for preset in config["extends"] if "enableVulnerabilityAlerts" in preset]
+    if config.get("vulnerabilityAlerts", {}).get("enabled") is True:
         found.append("vulnerabilityAlerts.enabled")
     for number, rule in enumerate(config["packageRules"]):
         found += [f"packageRules[{number}].{key}" for key in ("allowedVersions", "force") if key in rule]
@@ -60,6 +63,10 @@ def test_no_setting_lifts_a_block_in_a_security_update() -> None:
             {"extends": [":enableVulnerabilityAlertsWithLabel(security)"]},
             ":enableVulnerabilityAlertsWithLabel(security)",
         ),
+        (
+            {"extends": ["default:enableVulnerabilityAlertsWithLabel(security)"]},
+            "default:enableVulnerabilityAlertsWithLabel(security)",
+        ),
         ({"vulnerabilityAlerts": {"enabled": True}}, "vulnerabilityAlerts.enabled"),
         ({"packageRules": [{"allowedVersions": "<8.0.0"}]}, "packageRules[0].allowedVersions"),
         ({"packageRules": [{"force": {"enabled": True}}]}, "packageRules[0].force"),
@@ -68,7 +75,11 @@ def test_no_setting_lifts_a_block_in_a_security_update() -> None:
 )
 def test_a_setting_that_lifts_a_block_is_named(change: dict, named: str) -> None:
     """A rule that only disables an update is not reported; each of these settings is."""
-    config = {"extends": ["github>plurano/horistes"], "packageRules": [{"enabled": False}]}
+    config = {
+        "extends": ["github>plurano/horistes"],
+        "packageRules": [{"enabled": False}],
+        "vulnerabilityAlerts": {"enabled": False},
+    }
     assert _settings_that_lift_a_block(config) == []
     assert _settings_that_lift_a_block(config | change) == [named]
 
