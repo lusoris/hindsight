@@ -1018,7 +1018,7 @@ jobs:
     - name: Set up Node.js
       uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
       with:
-        node-version: '22'
+        node-version: '24'  # isolated-vm 7, installed by n8n-workflow 3, requires Node 24
 
     - name: Install dependencies
       working-directory: ./hindsight-integrations/n8n

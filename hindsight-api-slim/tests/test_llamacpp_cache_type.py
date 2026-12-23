@@ -1,17 +1,9 @@
 """The llama.cpp prompt cache must stay in RAM, never on disk.
 
-`llama_cpp.server` offers two prompt-cache backends. The `disk` one is backed
-by diskcache, which pickles its entries (CVE-2025-69872): anyone able to write
-to the cache directory gets code execution in the server process when an entry
-is read back. diskcache has had no release since 5.6.3 in 2023 and no fixed
-version exists, so choosing that backend is a permanent exposure rather than a
-version to bump.
-
-`ram` happens to be llama_cpp.server's own default, which is why this was never
-a live vulnerability. That is exactly the problem: the safety rested on a
-default in someone else's package, invisible at our call site. These tests
-assert we pass the flag ourselves, so switching to the disk backend has to be a
-deliberate edit rather than an inherited default that quietly changes.
+The `disk` backend uses diskcache. In versions affected by CVE-2025-69872,
+reading a malicious pickle from the cache directory could execute code in
+the server process. These tests verify that we force `--cache_type ram` even
+if the server default changes or extra arguments request the disk backend.
 """
 
 import asyncio
@@ -83,7 +75,7 @@ def test_cache_type_is_passed_explicitly(monkeypatch, tmp_path):
         "llama.cpp server started without an explicit --cache_type. The prompt "
         "cache backend would then follow llama_cpp.server's default, which can "
         "change without notice; the `disk` backend pickles via diskcache "
-        "(CVE-2025-69872, no fixed version)."
+        "(CVE-2025-69872 in affected diskcache versions)."
     )
 
 
