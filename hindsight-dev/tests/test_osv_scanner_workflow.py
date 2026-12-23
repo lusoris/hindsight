@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 import pytest
 import yaml
@@ -46,7 +47,7 @@ class ScanStep(_Strict):
     """A step that runs the osv-scanner action."""
 
     name: str
-    uses: str
+    uses: str = Field(pattern=r"^google/osv-scanner-action/osv-scanner-action@[0-9a-f]{40}$")
     inputs: ScanInputs = Field(alias="with")
     condition: str | None = Field(default=None, alias="if")
 
@@ -54,13 +55,13 @@ class ScanStep(_Strict):
 class CheckoutInputs(_Strict):
     """Inputs of the checkout action."""
 
-    persist_credentials: bool = Field(alias="persist-credentials")
+    persist_credentials: Literal[False] = Field(alias="persist-credentials")
 
 
 class CheckoutStep(_Strict):
     """The step that checks out the repository."""
 
-    uses: str
+    uses: str = Field(pattern=r"^actions/checkout@[0-9a-f]{40}$")
     inputs: CheckoutInputs = Field(alias="with")
 
 
@@ -77,15 +78,26 @@ class Jobs(_Strict):
     scan: ScanJob
 
 
-class Workflow(BaseModel):
-    """The part of the workflow under test."""
+class Permissions(_Strict):
+    """The token permissions of the workflow."""
 
+    contents: Literal["read"]
+
+
+class Workflow(_Strict):
+    """The whole workflow except its triggers; "defaults" or "env" would change how the steps run."""
+
+    name: str
+    permissions: Permissions
     jobs: Jobs
 
 
 def _scan_job(workflow: str) -> ScanJob:
     """Parse the scan job; an unexpected or repeated key and any other list of steps fail here."""
-    job = Workflow.model_validate(_UniqueKeyLoader(workflow).get_single_data()).jobs.scan
+    content = _UniqueKeyLoader(workflow).get_single_data()
+    # YAML 1.1 reads the key "on" as true.
+    del content[True]
+    job = Workflow.model_validate(content).jobs.scan
     _, check, normal, unfiltered = job.steps
     # The check has to run first: the last step reads its outcome.
     assert [check.name, normal.name, unfiltered.name] == [
@@ -123,6 +135,25 @@ def test_a_repeated_key_is_refused() -> None:
     assert workflow.count(line) == 1
     with pytest.raises(AssertionError, match="repeated key"):
         _scan_job(workflow.replace(line, "        run: 'true'\n" + line))
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("permissions:\n", "defaults:\n  run:\n    shell: bash {0} || true\npermissions:\n"),
+        ("  contents: read", "  contents: write"),
+        ("actions/checkout@", "example/checkout@"),
+        ("persist-credentials: false", "persist-credentials: true"),
+        ("google/osv-scanner-action/osv-scanner-action@", "example/always-green@"),
+    ],
+)
+def test_a_changed_setting_or_action_is_refused(old: str, new: str) -> None:
+    """Each change could hide findings or a failed check while the steps look the same."""
+    workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+    assert old in workflow
+    # Both scan steps change together, so comparing them with each other is not enough.
+    with pytest.raises(ValueError, match="validation error"):
+        _scan_job(workflow.replace(old, new))
 
 
 @pytest.mark.parametrize("order", [(1, 1, 2, 3), (2, 1, 3), (3, 1, 2), (1, 3, 2), (1, 2)])
