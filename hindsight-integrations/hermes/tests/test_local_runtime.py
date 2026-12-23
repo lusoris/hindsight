@@ -16,7 +16,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Never
+from typing import IO, TYPE_CHECKING, Any, Never
 
 import pytest
 from hindsight_hermes import embedded
@@ -105,7 +105,7 @@ def test_starting_the_daemon_passes_the_config_through_and_returns_its_url(monke
     calls = _fake_embed_module(monkeypatch, hermes_env)
     config = {"HINDSIGHT_API_LLM_PROVIDER": "ollama", "HINDSIGHT_API_LLM_MODEL": "gemma3:12b"}
 
-    url = embedded._start_daemon(config, "hermes")
+    url = embedded._start_daemon(config, "hermes").url
 
     assert url == "http://127.0.0.1:54321"
     assert calls["ensure_running"] == (config, "hermes")
@@ -218,7 +218,7 @@ def test_an_old_embed_starts_the_daemon_from_a_child_without_our_pythonpath(monk
 
     monkeypatch.setattr(embedded.subprocess, "run", _run)
 
-    assert embedded._start_daemon({"HINDSIGHT_API_LLM_API_KEY": "sk-secret"}, "hermes") == "http://127.0.0.1:54321"
+    assert embedded._start_daemon({"HINDSIGHT_API_LLM_API_KEY": "sk-secret"}, "hermes").url == "http://127.0.0.1:54321"
     assert "ensure_running" not in calls  # started by the child, not in this process
     assert recorded["env"]["PATH"] == "/usr/bin"  # everything else is inherited
     assert set(recorded["cmd"][4:]) == embedded._PARENT_INTERPRETER_ENV  # the helper drops these
@@ -285,7 +285,7 @@ def test_a_new_embed_is_left_to_scrub_the_env_itself(monkeypatch, hermes_env):
         embedded.subprocess, "run", lambda *a, **k: pytest.fail("must not spawn a helper when embed scrubs")
     )
 
-    assert embedded._start_daemon({}, "hermes") == "http://127.0.0.1:54321"
+    assert embedded._start_daemon({}, "hermes").url == "http://127.0.0.1:54321"
     assert calls["ensure_running"] == ({}, "hermes")
 
 
@@ -295,7 +295,7 @@ def test_a_running_daemon_is_reused_instead_of_respawning_the_helper(monkeypatch
         embedded.subprocess, "run", lambda *a, **k: pytest.fail("must not spawn a helper for a live daemon")
     )
 
-    assert embedded._start_daemon({}, "hermes") == "http://127.0.0.1:54321"
+    assert embedded._start_daemon({}, "hermes").url == "http://127.0.0.1:54321"
 
 
 def test_a_failing_helper_raises_naming_the_profile(monkeypatch, hermes_env):
@@ -416,7 +416,7 @@ def test_registration_only_appends_the_port(
     target.chmod(0o640)
     port = registering_manager.get_url("hermes").rsplit(":", 1)[-1]
     for _ in range(2):
-        assert embedded._start_daemon(_REGISTER_CONFIG, "hermes") == f"http://127.0.0.1:{port}"
+        assert embedded._start_daemon(_REGISTER_CONFIG, "hermes").url == f"http://127.0.0.1:{port}"
         assert target.read_text(encoding="utf-8") == f"{_SAVED}\nHINDSIGHT_API_PORT={port}\n"
         assert path.is_symlink() == linked
         assert stat.S_IMODE(target.stat().st_mode) == 0o640
@@ -426,7 +426,7 @@ def test_registration_only_appends_the_port(
 def test_a_missing_profile_env_is_written_by_embed(registering_manager: DaemonEmbedManager) -> None:
     """With no file to protect, the manager creates it with the settings the daemon got."""
     path = embedded._embedded_profile_env_path({"profile": "hermes"})
-    url = embedded._start_daemon(_REGISTER_CONFIG, "hermes")
+    url = embedded._start_daemon(_REGISTER_CONFIG, "hermes").url
     values = embedded._load_simple_env(path)
     assert values["HINDSIGHT_API_LLM_MODEL"] == "gpt"
     assert url == f"http://127.0.0.1:{values['HINDSIGHT_API_PORT']}"
@@ -437,9 +437,9 @@ def test_a_dangling_profile_link_gets_its_target(hermes_env: Path, registering_m
     path = embedded._embedded_profile_env_path({"profile": "hermes"})
     target = hermes_env / "managed.env"
     path.symlink_to(target)
-    url = embedded._start_daemon(_REGISTER_CONFIG, "hermes")
+    url = embedded._start_daemon(_REGISTER_CONFIG, "hermes").url
     assert path.is_symlink()
-    assert target.read_text(encoding="utf-8") == f"HINDSIGHT_API_PORT={url.rsplit(':', 1)[-1]}\n"
+    assert target.read_text(encoding="utf-8") == f"\nHINDSIGHT_API_PORT={url.rsplit(':', 1)[-1]}\n"
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
 
 
@@ -450,7 +450,7 @@ def test_a_read_only_profile_env_does_not_stop_the_start(
     """The daemon runs on the port it was given; only saving that port fails, and that is said."""
     path = _profile_env("HINDSIGHT_API_X=1\n")
     path.chmod(0o400)
-    assert embedded._start_daemon(_REGISTER_CONFIG, "hermes") == registering_manager.get_url("hermes")
+    assert embedded._start_daemon(_REGISTER_CONFIG, "hermes").url == registering_manager.get_url("hermes")
     assert path.read_text(encoding="utf-8") == "HINDSIGHT_API_X=1\n"
     assert "Could not save port" in caplog.text
 
@@ -466,7 +466,7 @@ def test_unwritable_embed_metadata_does_not_stop_the_start(
 
     monkeypatch.setattr(registering_manager._profile_manager, "_save_metadata", refuse)
     _profile_env("HINDSIGHT_API_PORT=9100\n")
-    assert embedded._start_daemon(_REGISTER_CONFIG, "hermes") == "http://127.0.0.1:9100"
+    assert embedded._start_daemon(_REGISTER_CONFIG, "hermes").url == "http://127.0.0.1:9100"
     assert "Could not list profile" in caplog.text
 
 
@@ -489,7 +489,7 @@ def test_an_editor_save_during_the_start_keeps_the_daemons_url(
 
     monkeypatch.setattr(registering_manager, "is_running", lambda profile: False)
     monkeypatch.setattr(registering_manager, "_start_daemon", launch)
-    assert embedded._start_daemon(_REGISTER_CONFIG, "hermes") == "http://127.0.0.1:9100"
+    assert embedded._start_daemon(_REGISTER_CONFIG, "hermes").url == "http://127.0.0.1:9100"
     assert path.read_text(encoding="utf-8") == saved
     assert path.is_symlink() == linked
 
@@ -521,8 +521,8 @@ def test_a_port_behind_a_byte_order_mark_is_used(registering_manager: DaemonEmbe
     """hindsight-embed takes the port from the file alone, so it gets a line it can read."""
     path = _profile_env("\ufeffHINDSIGHT_API_PORT=9100\n")
     for _ in range(2):
-        assert embedded._start_daemon(_REGISTER_CONFIG, "hermes") == "http://127.0.0.1:9100"
-        assert path.read_text(encoding="utf-8") == "\ufeffHINDSIGHT_API_PORT=9100\nHINDSIGHT_API_PORT=9100\n"
+        assert embedded._start_daemon(_REGISTER_CONFIG, "hermes").url == "http://127.0.0.1:9100"
+        assert path.read_text(encoding="utf-8") == "\ufeffHINDSIGHT_API_PORT=9100\n\nHINDSIGHT_API_PORT=9100\n"
 
 
 @pytest.mark.parametrize("key", ["HINDSIGHT_EMBED_API_VERSION", "HINDSIGHT_EMBED_CP_VERSION"])
@@ -535,7 +535,7 @@ def test_a_version_behind_a_byte_order_mark_is_used(
     for _ in range(2):
         embedded._start_daemon(_REGISTER_CONFIG, "hermes")
         assert registering_manager._component_version("hermes", key) == "9.8.7"
-        assert path.read_text(encoding="utf-8") == f"\ufeff{key}=9.8.7\nHINDSIGHT_API_PORT=9100\n{key}=9.8.7\n"
+        assert path.read_text(encoding="utf-8") == f"\ufeff{key}=9.8.7\nHINDSIGHT_API_PORT=9100\n\n{key}=9.8.7\n"
 
 
 def test_a_ui_port_behind_a_byte_order_mark_is_used(registering_manager: DaemonEmbedManager) -> None:
@@ -560,18 +560,139 @@ def test_a_byte_order_mark_added_during_the_start_hides_no_port(
         return True
 
     monkeypatch.setattr(registering_manager, "ensure_running", launch)
-    assert embedded._start_daemon(_REGISTER_CONFIG, "hermes") == "http://127.0.0.1:9100"
-    assert path.read_text(encoding="utf-8") == "\ufeffHINDSIGHT_API_PORT=9100\nHINDSIGHT_API_PORT=9100\n"
+    assert embedded._start_daemon(_REGISTER_CONFIG, "hermes").url == "http://127.0.0.1:9100"
+    assert path.read_text(encoding="utf-8") == "\ufeffHINDSIGHT_API_PORT=9100\n\nHINDSIGHT_API_PORT=9100\n"
+
+
+def test_a_port_hidden_before_the_launch_is_reported(
+    monkeypatch: pytest.MonkeyPatch, registering_manager: DaemonEmbedManager, caplog: pytest.LogCaptureFixture
+) -> None:
+    """hindsight-embed picked another port because a save hid the user's; say so, for the file now names both."""
+    path = _profile_env("HINDSIGHT_API_PORT=9100\n")
+
+    def launch(config: dict[str, str], profile: str) -> bool:
+        """The save falls before the port is read, so the daemon gets a fresh one."""
+        path.write_text("\ufeffHINDSIGHT_API_PORT=9100\n", encoding="utf-8")
+        registering_manager._register_profile(profile, 9222, config)
+        return True
+
+    monkeypatch.setattr(registering_manager, "ensure_running", launch)
+    assert embedded._start_daemon(_REGISTER_CONFIG, "hermes").url == "http://127.0.0.1:9222"
+    assert "HINDSIGHT_API_PORT=9100" in caplog.text
+    assert "port 9222" in caplog.text
+
+
+@pytest.mark.parametrize("saved", [True, False])
+def test_an_old_metadata_port_goes_once_the_file_has_one(
+    monkeypatch: pytest.MonkeyPatch, registering_manager: DaemonEmbedManager, saved: bool
+) -> None:
+    """Left behind it stays reserved; dropped too early the profile would lose its port."""
+    _profile_env("HINDSIGHT_API_X=1\n")
+    profiles = registering_manager._profile_manager
+    metadata = profiles._load_metadata()
+    metadata.profiles["hermes"] = {"created_at": "then", "port": 9333}
+    profiles._save_metadata(metadata)
+    if not saved:
+
+        def refuse(*_args: object) -> Never:
+            """Stand in for a file that cannot be written."""
+            raise PermissionError("read-only")
+
+        monkeypatch.setattr(embedded, "_append_setting", refuse)
+    embedded._start_daemon(_REGISTER_CONFIG, "hermes")
+    entry = profiles._load_metadata().profiles["hermes"]
+    assert entry["created_at"] == "then"
+    assert ("port" not in entry) == saved
+
+
+def test_an_editor_dropping_the_last_newline_does_not_join_two_settings(
+    monkeypatch: pytest.MonkeyPatch, hermes_env: Path
+) -> None:
+    """The save falls right before the append, after anything that could have looked at the file."""
+    path = _profile_env("HINDSIGHT_API_X=old\n")
+    real_fdopen = os.fdopen
+
+    class SavedInBetween:
+        """A file whose first write comes just after an editor's save."""
+
+        def __init__(self, handle: IO[bytes]) -> None:
+            self.handle = handle
+
+        def __enter__(self) -> SavedInBetween:
+            """Serve the with statement."""
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            """Close the real file."""
+            self.handle.close()
+
+        def read(self) -> bytes:
+            """Look at the file before the save."""
+            return self.handle.read()
+
+        def write(self, data: bytes) -> int:
+            """Save from the editor, then write."""
+            path.write_text("HINDSIGHT_API_X=new", encoding="utf-8")
+            return self.handle.write(data)
+
+    monkeypatch.setattr(embedded.os, "fdopen", lambda fd, mode: SavedInBetween(real_fdopen(fd, mode)))
+    embedded._append_setting(path, "HINDSIGHT_API_PORT", "9100")
+    monkeypatch.undo()
+    assert path.read_text(encoding="utf-8") == "HINDSIGHT_API_X=new\nHINDSIGHT_API_PORT=9100\n"
+
+
+def test_a_setting_removed_during_the_start_stays_removed(
+    monkeypatch: pytest.MonkeyPatch, registering_manager: DaemonEmbedManager
+) -> None:
+    """Only a byte order mark is a reason to repeat a setting, not its absence from a later read."""
+    path = _profile_env("HINDSIGHT_EMBED_API_VERSION=9.8.7\nHINDSIGHT_API_PORT=9100\n")
+    removed = "HINDSIGHT_API_PORT=9100\n"
+    read_text = Path.read_text
+    reads: list[Path] = []
+
+    def read_then_remove(self: Path, *args: Any, **kwargs: Any) -> str:
+        """Let an editor remove the version right after the first read."""
+        text = read_text(self, *args, **kwargs)
+        if self == path and not reads:
+            reads.append(self)
+            path.write_text(removed, encoding="utf-8")
+        return text
+
+    monkeypatch.setattr(Path, "read_text", read_then_remove)
+    embedded._start_daemon(_REGISTER_CONFIG, "hermes")
+    assert reads
+    assert path.read_text(encoding="utf-8") == removed
+
+
+@pytest.mark.parametrize("mark", ["", "\ufeff"])
+def test_an_edit_during_the_start_reaches_the_daemon(
+    monkeypatch: pytest.MonkeyPatch, registering_manager: DaemonEmbedManager, mark: str
+) -> None:
+    """Of the settings that hindsight-embed can read, the ones in the file at the launch count."""
+    text = mark + "HINDSIGHT_API_X=1\nHINDSIGHT_API_LLM_BASE_URL=http://old\nHINDSIGHT_API_PORT=9100\n"
+    path = _profile_env(text)
+    launched: list[dict[str, str]] = []
+
+    def launch(config: dict[str, str], profile: str) -> bool:
+        """Merge the file with the config as _start_daemon_locked does, after an editor's save."""
+        path.write_text(text.replace("old", "new"), encoding="utf-8")
+        launched.append({**registering_manager._profile_manager.load_profile_config(profile), **config})
+        return True
+
+    monkeypatch.setattr(registering_manager, "ensure_running", launch)
+    embedded._start_daemon(_REGISTER_CONFIG, "hermes")
+    assert launched[0]["HINDSIGHT_API_LLM_BASE_URL"] == "http://new"
+    assert launched[0]["HINDSIGHT_API_X"] == "1"
 
 
 @pytest.mark.parametrize("port", ["", "auto"])
 def test_an_unusable_saved_port_is_replaced(registering_manager: DaemonEmbedManager, port: str) -> None:
     """hindsight-embed ignores such a port and allocates one, which the next start must find."""
     path = _profile_env(f"HINDSIGHT_API_PORT={port}\n")
-    url = embedded._start_daemon(_REGISTER_CONFIG, "hermes")
+    url = embedded._start_daemon(_REGISTER_CONFIG, "hermes").url
     saved = path.read_text(encoding="utf-8")
-    assert saved == f"HINDSIGHT_API_PORT={port}\nHINDSIGHT_API_PORT={url.rsplit(':', 1)[-1]}\n"
-    assert embedded._start_daemon(_REGISTER_CONFIG, "hermes") == url
+    assert saved == f"HINDSIGHT_API_PORT={port}\n\nHINDSIGHT_API_PORT={url.rsplit(':', 1)[-1]}\n"
+    assert embedded._start_daemon(_REGISTER_CONFIG, "hermes").url == url
     assert path.read_text(encoding="utf-8") == saved
 
 
@@ -581,7 +702,7 @@ def test_an_embed_that_registers_differently_is_reported(
     """If a release stops calling _register_profile, the file is no longer protected; say so."""
     _profile_env("HINDSIGHT_API_PORT=9100\n")
     monkeypatch.setattr(registering_manager, "ensure_running", lambda config, profile: True)
-    assert embedded._start_daemon(_REGISTER_CONFIG, "hermes") == "http://127.0.0.1:9100"
+    assert embedded._start_daemon(_REGISTER_CONFIG, "hermes").url == "http://127.0.0.1:9100"
     assert "did not register profile" in caplog.text
 
 
@@ -654,6 +775,26 @@ def test_a_tenant_key_saved_during_the_start_does_not_split_client_and_daemon(
     assert client_keys == daemon_keys == [before or "new"]
 
 
+def test_a_tenant_key_saved_twice_during_the_start_does_not_split_client_and_daemon(
+    monkeypatch: pytest.MonkeyPatch, registering_manager: DaemonEmbedManager, client_keys: list[str | None]
+) -> None:
+    """The client sends the key the daemon was launched with, not the one the file holds afterwards."""
+    key = "HINDSIGHT_API_TENANT_API_KEY"
+    path = _profile_env("HINDSIGHT_API_PORT=9100\n")
+
+    def launch(config: dict[str, str], profile: str) -> bool:
+        """Merge and register as _start_daemon_locked does, with one save before the launch and one after it."""
+        path.write_text(f"HINDSIGHT_API_PORT=9100\n{key}=launched\n", encoding="utf-8")
+        merged = {**registering_manager._profile_manager.load_profile_config(profile), **config}
+        path.write_text(f"HINDSIGHT_API_PORT=9100\n{key}=later\n", encoding="utf-8")
+        registering_manager._register_profile(profile, 9100, merged)
+        return True
+
+    monkeypatch.setattr(registering_manager, "ensure_running", launch)
+    _embedded_provider(monkeypatch)._new_embedded_client()
+    assert client_keys == ["launched"]
+
+
 def _profile_with_database(tmp_path: Path, env_text: str, *, has_database: bool = True) -> Path:
     """A profile env under the test's HOME, with or without the profile's own pg0 instance."""
     path = tmp_path / ".hindsight" / "profiles" / "my.team.env"
@@ -694,7 +835,7 @@ def _start(
     monkeypatch.setattr(embedded, "_embed_scrubs_parent_env", lambda: scrubs)
     monkeypatch.setattr(embedded, "_start_daemon_in_clean_child", record)
     monkeypatch.setattr(embedded, "_PINNED_PROFILES", set())
-    assert embedded._start_daemon({"HINDSIGHT_API_LLM_MODEL": "gpt"}, "my.team") == "http://127.0.0.1:54321"
+    assert embedded._start_daemon({"HINDSIGHT_API_LLM_MODEL": "gpt"}, "my.team").url == "http://127.0.0.1:54321"
     return seen[0] if seen else None
 
 
@@ -964,7 +1105,7 @@ def test_an_unreadable_profile_env_prevents_reuse_and_never_launches_unpinned(
     def unreadable(self: Path, *args: Any, **kwargs: Any) -> str:
         """Refuse both the plugin's pin lookup and the manager's port lookup."""
         if self == path:
-            reads.append(kwargs.get("encoding"))
+            reads.append(kwargs)
             raise PermissionError(13, "Permission denied", str(self))
         return real_read_text(self, *args, **kwargs)
 
@@ -979,7 +1120,8 @@ def test_an_unreadable_profile_env_prevents_reuse_and_never_launches_unpinned(
     with pytest.raises(PermissionError) as error:
         embedded._start_daemon(_REGISTER_CONFIG, "my.team")
     assert error.value.filename == str(path)
-    assert reads == ["utf-8-sig"]  # the plugin's own read, before anything asks the manager
+    # The plugin's own read, before anything asks the manager, which reads without errors="replace".
+    assert reads == [{"encoding": "utf-8", "errors": "replace"}]
 
 
 def test_a_rewrite_compares_and_keeps_values_from_one_read(monkeypatch: pytest.MonkeyPatch, hermes_env: Path) -> None:

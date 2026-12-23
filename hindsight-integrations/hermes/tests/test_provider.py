@@ -429,14 +429,16 @@ def test_building_the_embedded_client_announces_before_it_waits(provider, monkey
     instance, _ = provider({"profile": "hermes"}, warning_callback=seen.append)
     instance._mode = "local_embedded"
     order = []
-    from hindsight_hermes.embedded import LocalRuntimeStatus
+    from hindsight_hermes.embedded import LocalRuntimeStatus, _RunningDaemon
 
     monkeypatch.setattr(plugin, "_check_local_runtime", lambda: LocalRuntimeStatus(available=True))
     monkeypatch.setattr(plugin, "_daemon_is_running", lambda profile: False)
     monkeypatch.setattr(plugin, "_installed_api_binary_exists", lambda: False)
     monkeypatch.setattr(plugin, "_build_embedded_profile_env", lambda cfg: {})
     monkeypatch.setattr(
-        plugin, "_start_daemon", lambda config, profile: order.append("started") or "http://127.0.0.1:1"
+        plugin,
+        "_start_daemon",
+        lambda config, profile: order.append("started") or _RunningDaemon("http://127.0.0.1:1", None),
     )
     monkeypatch.setattr(plugin, "Hindsight", lambda **kw: object(), raising=False)
     instance._warning_callback = lambda m: order.append("announced")
@@ -451,7 +453,7 @@ def test_the_embedded_client_sends_the_daemons_tenant_key(provider, monkeypatch)
     """#5023: a daemon running ApiKeyTenantExtension answers 401 to a keyless client."""
     instance, _ = provider({"profile": "hermes"})
     instance._mode = "local_embedded"
-    from hindsight_hermes.embedded import LocalRuntimeStatus, _embedded_profile_env_path
+    from hindsight_hermes.embedded import LocalRuntimeStatus, _embedded_profile_env_path, _RunningDaemon
 
     profile_env = _embedded_profile_env_path({"profile": "hermes"})
     profile_env.parent.mkdir(parents=True, exist_ok=True)
@@ -463,7 +465,7 @@ def test_the_embedded_client_sends_the_daemons_tenant_key(provider, monkeypatch)
             built.update(kwargs)
 
     monkeypatch.setattr(plugin, "_check_local_runtime", lambda: LocalRuntimeStatus(available=True))
-    monkeypatch.setattr(plugin, "_start_daemon", lambda config, profile: "http://127.0.0.1:1")
+    monkeypatch.setattr(plugin, "_start_daemon", lambda config, profile: _RunningDaemon("http://127.0.0.1:1", None))
     monkeypatch.setattr(plugin, "_installed_api_binary_exists", lambda: True)
     monkeypatch.setitem(sys.modules, "hindsight_client", SimpleNamespace(Hindsight=_Client))
 

@@ -923,10 +923,14 @@ class HindsightMemoryProvider(MemoryProvider):
         if tenant_key:
             daemon_config[_TENANT_API_KEY] = tenant_key
         self._announce_slow_first_start(profile)
-        self._embedded_url = _start_daemon(daemon_config, profile)
+        daemon = _start_daemon(daemon_config, profile)
+        self._embedded_url = daemon.url
         logger.info("Connected to embedded Hindsight daemon at %s", self._embedded_url)
-        # A key first saved during the start reaches the daemon from the file. A configured apiKey is the fallback.
-        api_key = tenant_key or _load_simple_env(_embedded_profile_env_path(cfg)).get(_TENANT_API_KEY) or self._api_key
+        # A key first saved during the start reaches the daemon from the file, and the start reports it. A daemon that
+        # was already running got its key before; the file is then the only place to look. Last, a configured apiKey.
+        api_key = (
+            daemon.tenant_key or _load_simple_env(_embedded_profile_env_path(cfg)).get(_TENANT_API_KEY) or self._api_key
+        )
         return Hindsight(base_url=self._embedded_url, api_key=api_key or None)
 
     def _new_cloud_client(self):
