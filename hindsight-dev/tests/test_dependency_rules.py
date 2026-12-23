@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -38,6 +39,16 @@ def _unchecked_settings(config: dict) -> list[str]:
             if not (key == "description" or key.startswith("match") or (key == "enabled" and value is False))
         ]
     return found
+
+
+def _literal_python_versions(workflow: dict) -> list[str]:
+    """Name each job with a step that is given a written-out Python version; Renovate moves such a number."""
+    return [
+        name
+        for name, job in workflow["jobs"].items()
+        for step in job.get("steps", [])
+        if not str((step.get("with") or {}).get("python-version", "${{")).startswith("${{")
+    ]
 
 
 def test_no_workspace_member_has_overrides() -> None:
@@ -105,3 +116,23 @@ def test_tar_majors_are_disabled_where_tar_is_overridden() -> None:
             "enabled": False,
         }
     ]
+
+
+def test_no_job_writes_out_its_python_version() -> None:
+    """Use python-version-file, or read the version from the file that decides it."""
+    paths = sorted((ROOT / ".github" / "workflows").glob("*.y*ml"))
+    assert paths
+    found = {path.name: _literal_python_versions(yaml.safe_load(path.read_bytes())) for path in paths}
+    assert {name: jobs for name, jobs in found.items() if jobs} == {}
+
+
+def test_a_written_out_python_version_is_named() -> None:
+    """Quoted and unquoted numbers are named; an expression and a version file are not."""
+    inputs = {
+        "quoted": {"python-version": "3.12"},
+        "unquoted": {"python-version": 3.12},
+        "expression": {"python-version": "${{ matrix.python-version }}"},
+        "file": {"python-version-file": ".python-version"},
+    }
+    jobs = {name: {"steps": [{"run": "true"}, {"with": value}]} for name, value in inputs.items()}
+    assert _literal_python_versions({"jobs": jobs | {"reusable": {"uses": "a/b"}}}) == ["quoted", "unquoted"]
