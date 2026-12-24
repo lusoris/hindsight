@@ -61,7 +61,7 @@ def _workflow(inputs: str, action: str = ACTION) -> str:
     return f"jobs:\n  build:\n    steps:\n    - uses: {action}0000 # v1\n{inputs}"
 
 
-def test_every_setup_uv_step_states_prune_cache():
+def test_every_setup_uv_step_states_prune_cache() -> None:
     """Read the real workflows, and fail if none of them uses the action."""
     texts = {path.name: path.read_text() for path in sorted(WORKFLOWS.glob("*.y*ml"))}
     assert any(ACTION in text for text in texts.values()), f"no {ACTION} step found in {WORKFLOWS}"
@@ -78,12 +78,12 @@ def test_every_setup_uv_step_states_prune_cache():
         _workflow("", action="Astral-sh/Setup-uv@"),
     ],
 )
-def test_a_step_that_does_not_state_it_is_named(text: str):
+def test_a_step_that_does_not_state_it_is_named(text: str) -> None:
     """No inputs, another input, a word the action ignores, and another spelling of the name."""
     assert _jobs_without_prune_cache(text) == ["build"]
 
 
 @pytest.mark.parametrize("value", ["true", "false"])
-def test_a_step_that_states_it_passes(value: str):
+def test_a_step_that_states_it_passes(value: str) -> None:
     """Both values are a choice. The check asks only that one is made."""
     assert _jobs_without_prune_cache(_workflow(f"      with: {{prune-cache: {value}}}\n")) == []
