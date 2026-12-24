@@ -9,6 +9,7 @@ this venv keeps only a client plus the daemon manager.
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import stat
@@ -393,6 +394,61 @@ def test_last_profile_assignment_wins(hermes_env: Path) -> None:
     path = _profile_env("X=first\nexport X='last'\n")
     assert embedded._load_simple_env(path) == {"X": "last"}
     assert embedded._load_simple_env(path, unquote=False) == {"X": "'last'"}
+
+
+# Every way these parts combine into one line of a profile env, and two of them for one key.
+_ENV_PREFIXES = ("", "  ", "export ", "  export   ", "export\t", "#", "# export ")
+_ENV_SEPARATORS = ("=", " = ", "", ": ")
+_ENV_VALUES = (
+    *("", "v", "  v  ", "a b", "a=b", "v # note", "#v", "$HOME", "a\\nb", "\u00e4", "a\u2028b", "a\x0cb"),
+    *('"', "'", '""', '"v"', "'v'", '" v "', "\"v'", '"v', 'v"', '"v" # note', '""v""', "'\"v\"'", "\"'v'\""),
+)
+_ENV_LINES = tuple(
+    f"{prefix}KEY{separator}{value}"
+    for prefix, separator, value in itertools.product(_ENV_PREFIXES, _ENV_SEPARATORS, _ENV_VALUES)
+)
+_ENV_ASSIGNMENTS = ("KEY=v", "export KEY='w'", 'KEY = "x"', "#KEY=y", "KEY", "KEY=")
+_ENV_TEXTS = (
+    *_ENV_LINES,
+    *("\n".join(pair) for pair in itertools.product(_ENV_ASSIGNMENTS, repeat=2)),
+    *("\r\n".join(pair) + "\r\n" for pair in itertools.product(_ENV_ASSIGNMENTS, repeat=2)),
+)
+
+
+def test_the_profile_env_reads_as_the_daemon_reads_it(tmp_path: Path) -> None:
+    """The plugin has its own env reader, and it decides from it whether a database was chosen. The expected
+    values come from the installed hindsight-embed, not from this file, so a difference on either side fails.
+    A byte order mark and bytes that are not UTF-8 are left out: the plugin accepts both on purpose."""
+    from hindsight_embed.profile_manager import parse_env_file
+
+    path = tmp_path / "hermes.env"
+    differing = {}
+    for text in _ENV_TEXTS:
+        path.write_bytes(text.encode())
+        ours, daemon = embedded._load_simple_env(path), parse_env_file(path)
+        if ours != daemon:
+            differing[text] = (ours, daemon)
+    assert differing == {}
+
+
+def test_a_rewrite_changes_nothing_the_daemon_reads(hermes_env: Path) -> None:
+    """Setup rewrites the whole profile env. The daemon must read each setting the plugin does not own as
+    before, also after a second rewrite."""
+    from hindsight_embed.profile_manager import parse_env_file
+
+    changed = {}
+    for text in _ENV_TEXTS:
+        path = _profile_env("")
+        path.write_bytes(text.encode())
+        before = parse_env_file(path)
+        for _ in range(2):
+            embedded._materialize_embedded_profile_env(_CFG)
+        after = {
+            key: value for key, value in parse_env_file(path).items() if key not in embedded._PLUGIN_PROFILE_ENV_KEYS
+        }
+        if after != before:
+            changed[text] = (before, after)
+    assert changed == {}
 
 
 def _linked(path: Path, target: Path) -> Path:
