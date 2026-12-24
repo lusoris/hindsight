@@ -20,8 +20,7 @@ ACTION = "astral-sh/setup-uv@"
 class _Inputs(BaseModel):
     """The input of setup-uv that this check reads."""
 
-    # Not `bool`: pydantic would accept "yes", which the action does not read as true.
-    prune_cache: object = Field(default=None, alias="prune-cache")
+    prune_cache: str = Field(default="", alias="prune-cache")
 
 
 class _Step(BaseModel):
@@ -46,13 +45,16 @@ class _Workflow(BaseModel):
 
 def _jobs_without_prune_cache(text: str) -> list[str]:
     """Name the job of each setup-uv step that does not set prune-cache to true or false."""
+    # BaseLoader keeps every value as written. The default loader turns `yes` and `on` into true,
+    # which setup-uv does not.
+    workflow = _Workflow.model_validate(yaml.load(text, Loader=yaml.BaseLoader))
     return [
         job_name
-        for job_name, job in _Workflow.model_validate(yaml.safe_load(text)).jobs.items()
+        for job_name, job in workflow.jobs.items()
         for step in job.steps
         # GitHub does not tell upper and lower case apart in the name of an action.
         if step.uses.lower().startswith(ACTION)
-        and not isinstance(_Inputs.model_validate(step.inputs or {}).prune_cache, bool)
+        and _Inputs.model_validate(step.inputs or {}).prune_cache not in ("true", "false")
     ]
 
 
@@ -74,6 +76,7 @@ def test_every_setup_uv_step_states_prune_cache() -> None:
     [
         _workflow(""),
         _workflow("      with: {enable-cache: true}\n"),
+        _workflow("      with: {prune-cache: yes}\n"),
         _workflow('      with: {prune-cache: "yes"}\n'),
         _workflow("", action="Astral-sh/Setup-uv@"),
     ],
