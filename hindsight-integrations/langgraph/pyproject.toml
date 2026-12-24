@@ -68,3 +68,12 @@ dev = [
     "pytest>=9.0.2",
     "pytest-asyncio>=0.23.0",
 ]
+
+[tool.uv]
+# The first langsmith and langgraph-sdk releases without orjson (every release
+# through 3.13.0 has unfixed memory-safety and key-collision advisories) require
+# Python >= 3.11, so a lock that also resolves for 3.10 keeps the older ones and
+# orjson with them. Restrict the development lockfile to 3.11+, which is what CI
+# runs; the published package metadata (requires-python >= 3.10) is unchanged.
+# Their replacement, meteorjson, is a temporary fork maintained until 2027-05-31.
+environments = ["python_version >= '3.11'"]
