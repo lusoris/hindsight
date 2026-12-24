@@ -72,6 +72,15 @@ dev = [
 # package -- `repair_json`, in tool_usage.py and agents/parser.py -- so the
 # override is narrow. Revisit if crewai relaxes the pin itself.
 override-dependencies = ["json-repair>=0.60.1"]
+# Every orjson release through 3.13.0 has unfixed memory-safety and key-collision
+# advisories. It arrives only through chromadb, which imports it in its HTTP
+# clients and its server; crewai opens the local PersistentClient, and nothing
+# here talks to a chromadb server. Leave it out of the development lock, where
+# chromadb.HttpClient then fails with a missing orjson module. This
+# does not reach the published metadata: an install of hindsight-crewai still
+# gets the orjson that chromadb asks for. Drop this once chromadb no longer
+# requires orjson or a fixed orjson is released.
+exclude-dependencies = ["orjson"]
 
 # Pillow 13 (the first release outside several open advisories) requires
 # Python >= 3.11, so a lock that also resolves for 3.10 keeps a vulnerable
