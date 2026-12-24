@@ -452,6 +452,7 @@ def test_a_rewrite_changes_nothing_the_daemon_reads(hermes_env: Path) -> None:
         before = foreign(path)
         for _ in range(2):
             embedded._materialize_embedded_profile_env(_CFG)
+            assert "HINDSIGHT_API_LLM_PROVIDER" in parse_env_file(path), "the rewrite wrote nothing"
             after = foreign(path)
             if after != before:
                 changed[text] = (before, after)
