@@ -397,7 +397,8 @@ def test_last_profile_assignment_wins(hermes_env: Path) -> None:
 
 
 # Every way these parts combine into one line of a profile env, two lines for one key, and files with several keys.
-_ENV_PREFIXES = ("", "  ", "export ", "  export   ", "export\t", "#", "# export ")
+# The last two give the keys "export KEY" and "#KEY": both readers drop one "export " before they look for a comment.
+_ENV_PREFIXES = ("", "  ", "export ", "  export   ", "export\t", "#", "# export ", "export export ", "export  #")
 _ENV_SEPARATORS = ("=", " = ", "", ": ")
 _ENV_VALUES = (
     *("", "v", "  v  ", "a b", "a=b", "v # note", "v\t# note", "#v", "$HOME", "a\\nb", "\u00e4", "a\u2028b", "a\x0cb"),
@@ -437,7 +438,8 @@ def test_the_profile_env_reads_as_the_daemon_reads_it(tmp_path: Path) -> None:
 
 def test_a_rewrite_changes_nothing_the_daemon_reads(hermes_env: Path) -> None:
     """Setup rewrites the whole profile env. The daemon must read each setting the plugin does not own in
-    these files as before, after the first rewrite and after a second one."""
+    these files as before, after the first rewrite and after a second one. That includes the odd keys of
+    ``export export KEY=v`` and ``export  #KEY=v``, which a bare ``key=value`` line would change or lose."""
     from hindsight_embed.profile_manager import parse_env_file
 
     def foreign(path: Path) -> dict[str, str]:
