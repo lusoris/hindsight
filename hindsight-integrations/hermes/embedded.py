@@ -661,7 +661,12 @@ def _materialize_embedded_profile_env(config: dict[str, Any], *, llm_api_key: st
             env_values.setdefault(key, value)
         elif env_values.get(key) == _unquote_env_value(value):
             env_values[key] = value
-    content = "".join(f"{key}={value}\n" for key, value in env_values.items())
+    # A key can itself start with "export " or "#" (from "export export KEY=v" or "export  #KEY=v"). Written bare,
+    # the first would lose that word on the next read and the second would be a comment. Readers drop one "export "
+    # before they look for either; the second space keeps "#" from starting the rest of the line.
+    content = "".join(
+        f"{'export  ' if key.startswith(('export ', '#')) else ''}{key}={value}\n" for key, value in env_values.items()
+    )
     try:
         _secure_write_profile_env(profile_env, content)
         _validate_profile_env_permissions(profile_env)
