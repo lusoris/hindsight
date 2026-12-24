@@ -520,6 +520,44 @@ def test_a_read_only_profile_env_does_not_stop_the_start(
     assert "Could not save port" in caplog.text
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes to a folder of any mode")
+@pytest.mark.parametrize("scrubs", [True, False], ids=["current embed", "old embed"])
+@pytest.mark.parametrize(
+    "text",
+    ["HINDSIGHT_API_PORT=9100\n", "HINDSIGHT_API_X=1\n", "\ufeffHINDSIGHT_API_PORT=9100\n", None],
+    ids=["port saved", "no port", "byte order mark", "no file"],
+)
+def test_a_running_daemon_is_reused_when_its_profile_folder_is_read_only(
+    monkeypatch: pytest.MonkeyPatch, registering_manager: DaemonEmbedManager, text: str | None, scrubs: bool
+) -> None:
+    """Reuse needs no write: no lock, sidecar, port or metadata that cannot be saved may stop it."""
+
+    def refuse(*_args: object, **_kwargs: object) -> Never:
+        """Stand in for a launch; the daemon already runs."""
+        raise AssertionError("launched a second daemon")
+
+    monkeypatch.setattr(registering_manager, "_start_daemon", refuse)
+    monkeypatch.setattr(embedded, "_start_daemon_in_clean_child", refuse)
+    monkeypatch.setattr(embedded, "_embed_scrubs_parent_env", lambda: scrubs)
+    path = _profile_env(text or "")
+    path.chmod(0o400)
+    if text is None:
+        path.unlink()
+    folders = [path.parent, path.parent.parent]
+    before = sorted(folders[1].rglob("*"))
+    for folder in folders:
+        folder.chmod(0o500)
+    try:
+        url = embedded._start_daemon(_REGISTER_CONFIG, "hermes").url
+        assert url == registering_manager.get_url("hermes")
+        assert sorted(folders[1].rglob("*")) == before
+    finally:
+        for folder in reversed(folders):
+            folder.chmod(0o700)
+    if text is not None:
+        assert path.read_text(encoding="utf-8") == text
+
+
 def test_unwritable_embed_metadata_does_not_stop_the_start(
     monkeypatch: pytest.MonkeyPatch, registering_manager: DaemonEmbedManager, caplog: pytest.LogCaptureFixture
 ) -> None:
