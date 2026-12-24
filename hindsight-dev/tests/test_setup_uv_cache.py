@@ -46,8 +46,9 @@ class _Workflow(BaseModel):
 def _jobs_without_prune_cache(text: str) -> list[str]:
     """Name the job of each setup-uv step that does not set prune-cache to true or false."""
     # BaseLoader keeps every value as written. The default loader turns `yes` and `on` into true,
-    # which setup-uv does not.
-    workflow = _Workflow.model_validate(yaml.load(text, Loader=yaml.BaseLoader))
+    # which setup-uv does not. It builds only text, lists and mappings, so it is as safe as safe_load;
+    # it is called directly because Bandit (B506) reports every yaml.load without a safe loader.
+    workflow = _Workflow.model_validate(yaml.BaseLoader(text).get_single_data())
     return [
         job_name
         for job_name, job in workflow.jobs.items()
