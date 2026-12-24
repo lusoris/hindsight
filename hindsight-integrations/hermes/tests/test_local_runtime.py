@@ -401,7 +401,8 @@ _ENV_PREFIXES = ("", "  ", "export ", "  export   ", "export\t", "#", "# export 
 _ENV_SEPARATORS = ("=", " = ", "", ": ")
 _ENV_VALUES = (
     *("", "v", "  v  ", "a b", "a=b", "v # note", "v\t# note", "#v", "$HOME", "a\\nb", "\u00e4", "a\u2028b", "a\x0cb"),
-    *('"', "'", '""', '"v"', "'v'", '" v "', "\"v'", '"v', 'v"', '"v" # note', '""v""', "'\"v\"'", "\"'v'\""),
+    *('"', "'", '""', '"v"', "'v'", '" v "', "\"v'", '"v', 'v"', '""v""', "'\"v\"'", "\"'v'\""),
+    *('"v" # note', '"a # b"', '"a\\nb"', '"$HOME"'),
 )
 _ENV_LINES = tuple(
     f"{prefix}KEY{separator}{value}"
