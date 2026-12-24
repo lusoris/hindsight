@@ -543,19 +543,23 @@ def test_a_running_daemon_is_reused_when_its_profile_folder_is_read_only(
     path.chmod(0o400)
     if text is None:
         path.unlink()
+    path.with_name("other.env").write_text("HINDSIGHT_API_PORT=9200\n", encoding="utf-8")
     folders = [path.parent, path.parent.parent]
-    before = sorted(folders[1].rglob("*"))
+
+    def snapshot() -> dict[Path, tuple[int, bytes | None]]:
+        """Mode and content of everything under the folder: a changed file is a write too."""
+        return {p: (p.stat().st_mode, p.read_bytes() if p.is_file() else None) for p in folders[1].rglob("*")}
+
     for folder in folders:
         folder.chmod(0o500)
     try:
+        before = snapshot()
         url = embedded._start_daemon(_REGISTER_CONFIG, "hermes").url
         assert url == registering_manager.get_url("hermes")
-        assert sorted(folders[1].rglob("*")) == before
+        assert snapshot() == before
     finally:
         for folder in reversed(folders):
             folder.chmod(0o700)
-    if text is not None:
-        assert path.read_text(encoding="utf-8") == text
 
 
 def test_unwritable_embed_metadata_does_not_stop_the_start(
