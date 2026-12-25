@@ -331,9 +331,9 @@ jobs:
 
     - name: Install cargo-about
       if: matrix.asset_name == 'hindsight-linux-amd64'
-      uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
       with:
-        tool: cargo-about@0.9.1
+        tool: cargo-about@0.9.3
 
     - name: Verify cargo-about
       if: matrix.asset_name == 'hindsight-linux-amd64'
@@ -496,7 +496,7 @@ jobs:
         labels: ${{ steps.meta.outputs.labels }}
 
     - name: Install cosign
-      uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+      uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
 
     - name: Sign published images
       env:
@@ -654,7 +654,7 @@ jobs:
     # published. With immutable releases enabled a published release is sealed,
     # and assets uploaded after publication are rejected.
     - name: Create GitHub Release (draft)
-      uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+      uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
       with:
         files: release-assets/*
         generate_release_notes: true
