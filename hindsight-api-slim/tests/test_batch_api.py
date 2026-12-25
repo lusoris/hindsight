@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from hindsight_api.config import HindsightConfig
+from hindsight_api.engine.operation_metadata import RetainExtractionErrors
 from hindsight_api.engine.retain.fact_extraction import (
     RetainContent,
     extract_facts_from_contents,
@@ -1104,8 +1105,13 @@ async def test_batch_api_sanitizes_model_authored_text(mock_llm_config, hindsigh
     ids=["repairable", "unrepairable"],
 )
 async def test_batch_api_handles_stringified_facts(
-    mock_llm_config, test_contents, hindsight_config, facts_text, expected_facts, expected_errors
-):
+    mock_llm_config: MagicMock,
+    test_contents: list[RetainContent],
+    hindsight_config: HindsightConfig,
+    facts_text: str,
+    expected_facts: int,
+    expected_errors: list[str],
+) -> None:
     """A ``facts`` value sent as text is decoded; text without facts is an extraction
     error, because the batch path cannot re-ask and would otherwise report 0 facts."""
     mock_llm_config._provider_impl.supports_batch_api = AsyncMock(return_value=True)
@@ -1127,9 +1133,9 @@ async def test_batch_api_handles_stringified_facts(
         ]
     )
 
-    recorded = []
+    recorded: list[str] = []
 
-    async def _capture(pool, operation_id, schema, errors):
+    async def _capture(pool: None, operation_id: None, schema: None, errors: RetainExtractionErrors) -> None:
         """Keep the messages that would be written to the operation."""
         recorded.extend(errors.sample)
 

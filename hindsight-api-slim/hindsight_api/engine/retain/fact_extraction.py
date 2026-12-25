@@ -29,6 +29,7 @@ from ..llm_wrapper import (
     parse_llm_json,
     sanitize_llm_output,
     sanitize_value,
+    strip_json_fence,
 )
 from ..operation_metadata import RetainExtractionErrors
 from ..remote_retry import status_code_of
@@ -2036,6 +2037,42 @@ def _split_json_values(text: str) -> list[str]:
     return parts or [text]
 
 
+def _holds_one_finished_json_value(text: str) -> bool:
+    """Whether the brackets of malformed JSON text open and close exactly one value.
+
+    The structural repair never fails: it closes a cut-off array and keeps only the
+    last of several values, and both lose facts without an error. So the text itself
+    has to show that nothing is missing. A surplus closing bracket is ignored, and a
+    closing bracket also ends the unclosed values inside its own, because the repair
+    handles both without losing a fact.
+    """
+    open_brackets: list[str] = []
+    in_string = False
+    escaped = False
+    finished = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "[{":
+            if finished:
+                return False
+            open_brackets.append(char)
+        elif char in "]}":
+            opener = "[" if char == "]" else "{"
+            if opener in open_brackets:
+                while open_brackets.pop() != opener:
+                    pass
+                finished = not open_brackets
+    return finished and not in_string
+
+
 def _decode_stringified_facts(raw: str) -> list[dict[str, Any]] | None:
     """Decode a ``facts`` value that arrived as JSON text instead of an array.
 
@@ -2043,31 +2080,51 @@ def _decode_stringified_facts(raw: str) -> list[dict[str, Any]] | None:
     serving stack's tool parser decides the shape of ``facts``. A parser that cannot
     type the argument returns the generated text, which is usually malformed JSON.
 
-    Returns None when the text holds no facts array, so the caller treats the reply
-    as a broken envelope: re-asked when streaming, recorded as an error in a batch.
-    An empty array counts only when the text says so literally. The structural repair
-    also yields ``[]`` for a cut-off array, and that must not pass as "no facts".
+    Returns None when the text holds no complete facts array, so the caller treats the
+    reply as a broken envelope: re-asked when streaming, recorded as an error in a batch.
+    An empty array counts only when the whole text is one literal ``[]``.
 
     Arrays written back to back are decoded one by one and joined, because the repair
     keeps only the last of them and would drop the other facts without an error.
     """
-    parts = _split_json_values(raw)
-    if len(parts) > 1:
-        decoded_parts = [_decode_stringified_facts(part) for part in parts]
-        if any(part is None for part in decoded_parts):
-            return None
-        return [fact for part in decoded_parts for fact in part or []]
+    # The fence has to go first: it hides back-to-back arrays from the split.
+    text = strip_json_fence(raw)
+    # Besides JSONDecodeError the decoder raises RecursionError on deep nesting and a
+    # plain ValueError on an integer with too many digits. Escaping from here, either
+    # one would end a batch before the results of its other chunks are read.
     try:
-        decoded = parse_llm_json(raw)
-    except json.JSONDecodeError:
+        parts = _split_json_values(text)
+        if len(parts) > 1:
+            return _join_fact_arrays([_decode_stringified_facts(part) for part in parts])
+        if not _holds_one_finished_json_value(text):
+            return None
+        decoded = parse_llm_json(text)
+    except (ValueError, RecursionError):
         return None
     if isinstance(decoded, dict):
         decoded = [decoded]
     if not isinstance(decoded, list) or not all(isinstance(item, dict) for item in decoded):
         return None
-    if not decoded and "".join(raw.split()) != "[]":
+    if not decoded and "".join(text.split()) != "[]":
         return None
     return decoded
+
+
+def _join_fact_arrays(arrays: list[list[dict[str, Any]] | None]) -> list[dict[str, Any]] | None:
+    """Join the facts of back-to-back arrays, or None when one is unreadable or all are empty.
+
+    Causal links are kept for the first array only. They name their target by position,
+    and nothing says whether a later array counts from its own start or from the first
+    fact of the reply, so keeping them could store a link to the wrong fact.
+    """
+    joined: list[dict[str, Any]] = []
+    for facts in arrays:
+        if facts is None:
+            return None
+        if joined:
+            facts = [{key: value for key, value in fact.items() if key != "causal_relations"} for fact in facts]
+        joined.extend(facts)
+    return joined or None
 
 
 def _coerce_fact_response(response: Any) -> dict[str, Any] | None:

@@ -382,6 +382,17 @@ def _escape_control_chars_in_json(text: str) -> str:
     return "".join(out)
 
 
+def strip_json_fence(raw: str) -> str:
+    """Strip surrounding whitespace and a Markdown code fence (```json ... ```) from LLM output."""
+    text = raw.strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[1] if "\n" in text else text[3:]
+        if text.endswith("```"):
+            text = text[:-3]
+        text = text.strip()
+    return text
+
+
 def parse_llm_json(raw: str) -> Any:
     """
     Robustly parse JSON returned by an LLM.
@@ -417,14 +428,7 @@ def parse_llm_json(raw: str) -> Any:
         json.JSONDecodeError: If the text cannot be parsed even after cleanup
             and structural repair (e.g. repair yields an empty result).
     """
-    text = raw.strip()
-
-    # Strip markdown code fences (some models wrap JSON in ```json ... ```)
-    if text.startswith("```"):
-        text = text.split("\n", 1)[1] if "\n" in text else text[3:]
-        if text.endswith("```"):
-            text = text[:-3]
-        text = text.strip()
+    text = strip_json_fence(raw)
 
     try:
         return sanitize_value(json.loads(text))

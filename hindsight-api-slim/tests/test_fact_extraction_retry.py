@@ -308,10 +308,21 @@ _FACT = '{"what": "%s", "when": "N/A", "where": "N/A", "who": "N/A", "why": "N/A
         (f"[{_FACT % 'a'}][{_FACT % 'b'}]", ["a", "b"]),
         (f"[{_FACT % 'a'}]\n[]\n[{_FACT % 'b'}]", ["a", "b"]),
         (_FACT % "a", ["a"]),
+        (f"```json\n[{_FACT % 'a'}][{_FACT % 'b'}]\n```", ["a", "b"]),
+        ('[{"what": "a ] } [ \\" {"}, {"what": "b"},]', ['a ] } [ " {', "b"]),
     ],
-    ids=["valid", "trailing-comma", "extra-brace", "concatenated-arrays", "arrays-on-lines", "lone-object"],
+    ids=[
+        "valid",
+        "trailing-comma",
+        "extra-brace",
+        "concatenated-arrays",
+        "arrays-on-lines",
+        "lone-object",
+        "fenced-arrays",
+        "brackets-in-strings",
+    ],
 )
-def test_stringified_facts_are_decoded(raw, expected):
+def test_stringified_facts_are_decoded(raw: str, expected: list[str]) -> None:
     """A ``facts`` value that arrives as JSON text is decoded, other keys are kept."""
     from hindsight_api.engine.retain.fact_extraction import _coerce_fact_response
 
@@ -322,24 +333,71 @@ def test_stringified_facts_are_decoded(raw, expected):
     assert coerced["extra"] == 1
 
 
-@pytest.mark.parametrize("raw", ["[]", " [ ] "])
-def test_stringified_empty_array_is_an_empty_extraction(raw):
+def test_causal_links_survive_only_where_their_target_is_certain() -> None:
+    """A position in a later back-to-back array may count from either start, so it is dropped."""
+    from hindsight_api.engine.retain.fact_extraction import _coerce_fact_response
+
+    linked = '{"what": "%s", "causal_relations": [{"target_index": 0, "relation_type": "caused_by"}]}'
+    raw = f"[{_FACT % 'a'}, {linked % 'b'}][{_FACT % 'c'}, {linked % 'd'}]"
+
+    coerced = _coerce_fact_response({"facts": raw})
+
+    assert coerced is not None
+    links = {fact["what"]: fact.get("causal_relations") for fact in coerced["facts"]}
+    assert links == {"a": None, "b": [{"target_index": 0, "relation_type": "caused_by"}], "c": None, "d": None}
+
+
+@pytest.mark.parametrize("raw", ["[]", " [ ] ", "```json\n[]\n```"])
+def test_stringified_empty_array_is_an_empty_extraction(raw: str) -> None:
     """An empty array sent as text still means "nothing to extract"."""
     from hindsight_api.engine.retain.fact_extraction import _coerce_fact_response
 
     assert _coerce_fact_response({"facts": raw}) == {"facts": []}
 
 
-@pytest.mark.parametrize("raw", ["", "no facts were found", "[", '["a", "b"]', "42", "[] 42"])
-def test_text_without_a_facts_array_is_a_broken_envelope(raw):
-    """Text that holds no facts must not pass as an empty extraction."""
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "no facts were found",
+        "[",
+        '["a", "b"]',
+        "42",
+        "[] 42",
+        "[] []",
+        # Cut off inside the second fact, and right after a complete one.
+        f'[{_FACT % "a"}, {{"what":',
+        f"[{_FACT % 'a'},",
+        # Back to back and malformed: the repair would keep only the second array.
+        f"[{_FACT % 'a'},][{_FACT % 'b'}]",
+        # Decoder limits: RecursionError, and ValueError for an integer with too many digits.
+        "[" * 100_000 + "]" * 100_000,
+        f'[{{"what": {"9" * 5000}}}]',
+    ],
+    ids=[
+        "empty",
+        "prose",
+        "open-bracket",
+        "strings",
+        "number",
+        "array-and-number",
+        "two-empty-arrays",
+        "cut-inside-a-fact",
+        "cut-after-a-fact",
+        "malformed-concatenation",
+        "deep-nesting",
+        "huge-integer",
+    ],
+)
+def test_text_without_a_facts_array_is_a_broken_envelope(raw: str) -> None:
+    """Text that holds no complete facts array must not pass as an extraction."""
     from hindsight_api.engine.retain.fact_extraction import _coerce_fact_response
 
     assert _coerce_fact_response({"facts": raw}) is None
 
 
 @pytest.mark.asyncio
-async def test_stringified_facts_need_no_second_call():
+async def test_stringified_facts_need_no_second_call() -> None:
     """Decodable text is accepted on the first attempt instead of being re-asked."""
     from hindsight_api.engine.retain.fact_extraction import _extract_facts_from_chunk
 
