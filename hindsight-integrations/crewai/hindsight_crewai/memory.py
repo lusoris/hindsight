@@ -46,7 +46,7 @@ class HindsightMemory(Memory):
     )
     consolidation_threshold: float = Field(
         default=1.0,
-        description="Disables CrewAI client-side consolidation by default (scores are < 1.0).",
+        description="Disables CrewAI client-side consolidation by default (storage scores never reach 1.0).",
     )
     consolidation_limit: int = Field(
         default=1,

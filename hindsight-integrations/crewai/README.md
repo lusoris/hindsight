@@ -154,7 +154,7 @@ storage = HindsightStorage(
 
 ### Using CrewAI `Memory` Directly
 
-`HindsightMemory` subclasses CrewAI's `Memory` with defaults tuned for Hindsight (`embedder=HindsightTextEncoder()`, shallow recall, semantic weight 1.0, client-side consolidation disabled). Every setting remains overridable, or you can pass `HindsightStorage` and `HindsightTextEncoder` directly to CrewAI's `Memory`:
+`HindsightMemory` subclasses CrewAI's `Memory` with defaults tuned for Hindsight (`embedder=HindsightTextEncoder()`, shallow recall, semantic weight 1.0, client-side consolidation disabled). Every setting remains overridable. You can also pass `HindsightStorage` and `HindsightTextEncoder` directly to CrewAI's `Memory`; keep its consolidation off then, because it compares storage scores as similarities and they are rank positions here (see [Limits](#limits)):
 
 ```python
 from crewai.memory.unified_memory import Memory
@@ -163,8 +163,17 @@ from hindsight_crewai import HindsightStorage, HindsightTextEncoder
 memory = Memory(
     storage=HindsightStorage(bank_id="my-crew"),
     embedder=HindsightTextEncoder(),
+    consolidation_threshold=1.0,  # Hindsight consolidates on the server
 )
 ```
+
+## Limits
+
+- **Search returns extracted facts.** The content of a found record is what Hindsight extracted from the saved text, not the text itself. `get_record` and `list_records` return the saved text.
+- **Scores are rank positions.** The best match always scores 0.8 and the rest fall evenly towards 0, so a score or `min_score` says nothing about how relevant a record is.
+- **Recall is bounded.** `max_tokens` caps the result, so a search can return fewer records than `limit`, and the server shortens very long queries.
+- **Observations are not records.** Hindsight consolidates them across documents, so `search` leaves them out. `HindsightReflectTool` uses them.
+- **Deleting covers the whole bank.** `reset()` deletes the bank, and `delete()` without criteria deletes every document in it, including data that other applications stored there. Give CrewAI its own bank.
 
 ## Migrating from ExternalMemory
 

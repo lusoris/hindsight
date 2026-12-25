@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 from crewai import Agent, Crew, Task
 from crewai.llms.base_llm import BaseLLM
+from crewai.memory.types import MemoryRecord
 from crewai.memory.unified_memory import Memory
 
 from hindsight_crewai import (
@@ -156,8 +157,8 @@ class TestHindsightMemory:
         assert len(arch_matches) == 1
         assert arch_matches[0].record.content == "Hindsight stores facts, entities, and observations."
         assert arch_matches[0].record.metadata == {"owner": "platform"}
-        # semantic_weight=1, recency_weight=0, importance_weight=0 -> composite equals storage score (0.5 for n=1)
-        assert arch_matches[0].score == pytest.approx(0.5)
+        # semantic_weight=1, recency_weight=0, importance_weight=0 -> composite equals the storage score of the top rank
+        assert arch_matches[0].score == pytest.approx(0.8)
 
         fin_matches = memory.recall("Revenue", scope="/finance")
         assert {m.record.content for m in fin_matches} == {"Revenue 2024: $12M", "Revenue 2025: $19M"}
@@ -169,7 +170,7 @@ class TestHindsightMemory:
         memory.close()
 
     def test_crewai_privacy_filtering_works_end_to_end(self) -> None:
-        """Verify CrewAI's source-based privacy filter works over HindsightStorage records and observations."""
+        """Verify CrewAI's source-based privacy filter works over HindsightStorage records."""
         trap_llm = TrapLLM()
         memory, _, fake = self._make_memory(llm=trap_llm)
 
@@ -204,13 +205,12 @@ class TestHindsightMemory:
         admin_view = {m.record.content for m in memory.recall("quota", scope="/notes", include_private=True)}
         assert admin_view == {"Alice's private API quota note", "Public team quota policy"}
 
-        # Tag-only consolidated observation also respects CrewAI's privacy filter.
+        # A fact that carries only tags also respects CrewAI's privacy filter.
         fake.banks["crew-bank"].facts = [
             StoredFact(
-                id="obs-priv",
-                document_id=None,
-                fact_type="observation",
-                text="Consolidated private quota observation",
+                id="tag-only",
+                document_id="alice-note",
+                text="Private quota fact",
                 metadata=None,
                 tags=["crewai:scope:/notes", "crewai:private", "crewai:source:alice"],
             )
@@ -219,6 +219,25 @@ class TestHindsightMemory:
         assert len(memory.recall("quota", scope="/notes", source="alice")) == 1
         assert trap_llm.calls == 0
         memory.close()
+
+    def test_plain_memory_saves_beside_unrelated_records_without_consolidating_them(self) -> None:
+        """Verify CrewAI's default consolidation never takes a rank score for near-identical content."""
+        trap_llm = TrapLLM()
+        fake = FakeHindsightClient()
+        storage = HindsightStorage(bank_id="crew-bank")
+        attach_fake_client(storage, fake)
+        plain_memory = Memory(storage=storage, embedder=HindsightTextEncoder(), llm=trap_llm)
+        storage.save([MemoryRecord(id=f"old-{i}", content=f"Unrelated note {i}", scope="/notes") for i in range(20)])
+        before = {doc_id: doc.original_text for doc_id, doc in fake.banks["crew-bank"].documents.items()}
+
+        created = plain_memory.remember("Zebra crossing", scope="/notes", categories=["road"], importance=0.5)
+        plain_memory.drain_writes()
+
+        assert trap_llm.calls == 0
+        assert created is not None
+        after = {doc_id: doc.original_text for doc_id, doc in fake.banks["crew-bank"].documents.items()}
+        assert after == {**before, created.id: "Zebra crossing"}
+        plain_memory.close()
 
     def test_plain_memory_without_hindsight_text_encoder_raises_hindsight_error(self) -> None:
         """Verify plain CrewAI Memory without HindsightTextEncoder raises HindsightError."""

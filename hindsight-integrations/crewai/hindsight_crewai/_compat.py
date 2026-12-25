@@ -19,6 +19,9 @@ import threading
 from collections.abc import Callable
 from typing import Any
 
+# Limit on one call of a single client operation.
+_CALL_TIMEOUT_SECONDS = 60
+
 _thread_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
 _thread_init_lock = threading.Lock()
 _initialized_threads: set[int] = set()
@@ -48,10 +51,24 @@ def _invoke_on_thread_loop(fn: Callable[..., Any], *args: Any, **kwargs: Any) ->
 def call_sync(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     """Run a sync or async Hindsight client callable on the persistent-loop worker pool."""
     future = _thread_pool.submit(_invoke_on_thread_loop, fn, *args, **kwargs)
-    return future.result(timeout=60)
+    return future.result(timeout=_CALL_TIMEOUT_SECONDS)
 
 
 async def call_async(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     """Await a sync or async Hindsight client callable without blocking the caller's event loop."""
     future = _thread_pool.submit(_invoke_on_thread_loop, fn, *args, **kwargs)
-    return await asyncio.wait_for(asyncio.wrap_future(future), timeout=60)
+    return await asyncio.wait_for(asyncio.wrap_future(future), timeout=_CALL_TIMEOUT_SECONDS)
+
+
+# Paging through a large bank, or deleting it document by document, may well take longer than
+# one call. Giving up on it would not stop the worker thread: the caller would get an error
+# while its documents kept disappearing. These two wait for the end, and ``fn`` has to bound
+# each of its HTTP requests itself.
+def call_sync_unbounded(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Run ``fn`` like ``call_sync`` but wait until it ends."""
+    return _thread_pool.submit(_invoke_on_thread_loop, fn, *args, **kwargs).result()
+
+
+async def call_async_unbounded(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Await ``fn`` like ``call_async`` but wait until it ends."""
+    return await asyncio.wrap_future(_thread_pool.submit(_invoke_on_thread_loop, fn, *args, **kwargs))

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 import pytest
 from crewai.memory.storage.backend import StorageBackend
-from crewai.memory.types import MemoryRecord
+from crewai.memory.types import MemoryConfig, MemoryRecord
 from hindsight_client_api.exceptions import NotFoundException, ServiceException
 
 from hindsight_crewai import (
@@ -17,6 +18,8 @@ from hindsight_crewai import (
     configure,
     reset_config,
 )
+
+from hindsight_crewai import _compat
 
 from .conftest import FakeHindsightClient, StoredFact, attach_fake_client
 
@@ -59,10 +62,10 @@ class TestHindsightStorage:
 
     def test_removed_per_agent_arguments_are_rejected(self) -> None:
         """Verify removed per_agent_banks and bank_resolver arguments raise TypeError."""
-        with pytest.raises(TypeError):
-            HindsightStorage(bank_id="test", per_agent_banks=True)  # type: ignore[call-arg]
-        with pytest.raises(TypeError):
-            HindsightStorage(bank_id="test", bank_resolver=lambda b, a: b)  # type: ignore[call-arg]
+        removed: dict[str, Any] = {"per_agent_banks": True, "bank_resolver": lambda bank, agent: bank}
+        for name, value in removed.items():
+            with pytest.raises(TypeError, match=name):
+                HindsightStorage(bank_id="test", **{name: value})
 
     def test_config_resolution_and_overrides(self) -> None:
         """Verify global config fallback and per-instance constructor overrides."""
@@ -253,7 +256,7 @@ class TestHindsightStorage:
                 StoredFact(
                     id="legacy-untagged-fact",
                     text="Rust legacy untagged note",
-                    document_id=None,
+                    document_id="legacy-untagged-doc",
                     metadata=None,
                     tags=[],
                 )
@@ -264,7 +267,7 @@ class TestHindsightStorage:
         unscoped = storage.search(_enc("Rust"))
         unscoped_ids = [rec.id for rec, _ in unscoped]
         assert "tagged-1" in unscoped_ids
-        assert "legacy-untagged-fact" in unscoped_ids
+        assert "legacy-untagged-doc" in unscoped_ids
 
         last_recall = [kw for name, kw in fake.operations if name == "recall"][-1]
         assert last_recall["tags"] == ["tenant:acme"]
@@ -283,8 +286,8 @@ class TestHindsightStorage:
             {"tags": ["tenant:acme"], "match": "any_strict"},
         ]
 
-    def test_search_merges_facts_per_document_scores_below_one_and_filters_min_score(self) -> None:
-        """Verify multi-fact merge by document_id, orphan fallback to fact id, and 1-(i+1)/(n+1) scores."""
+    def test_search_merges_facts_per_document_and_scores_by_rank(self) -> None:
+        """Verify facts merge by document_id and scores fall evenly from 0.8 with the rank."""
         fake = FakeHindsightClient()
         storage = self._make_storage(fake)
         fake.create_bank("test-bank")
@@ -313,28 +316,89 @@ class TestHindsightStorage:
                     tags=["crewai:scope:/s"],
                 ),
                 StoredFact(
-                    id="orphan-fact-9",
-                    document_id=None,
-                    text="Alpha standalone observation",
+                    id="f4",
+                    document_id="doc-gamma",
+                    text="Gamma fact",
                     metadata=None,
                     tags=["crewai:scope:/s"],
                 ),
             ],
         )
 
-        # Query with no word overlap preserves fake's rank order: doc-alpha (rank 0), doc-beta (rank 1), orphan (rank 2)
+        # Query with no word overlap preserves fake's rank order: doc-alpha (rank 0), doc-beta (rank 1), doc-gamma (rank 2)
         results = storage.search(_enc("zzzz"), scope_prefix="/s", limit=10)
-        assert [rec.id for rec, _ in results] == ["doc-alpha", "doc-beta", "orphan-fact-9"]
+        assert [rec.id for rec, _ in results] == ["doc-alpha", "doc-beta", "doc-gamma"]
         assert results[0][0].content == "Alpha fact one\nAlpha fact two"
 
         scores = [score for _, score in results]
-        # n = 3 -> scores are 3/4, 2/4, 1/4: strictly < 1.0 and strictly descending
-        assert scores == pytest.approx([0.75, 0.5, 0.25])
-        assert all(0.0 < s < 1.0 for s in scores)
-        assert scores == sorted(scores, reverse=True)
+        assert scores == pytest.approx([0.8, 0.8 * 2 / 3, 0.8 / 3])
 
         filtered = storage.search(_enc("zzzz"), scope_prefix="/s", min_score=0.5)
         assert [rec.id for rec, _ in filtered] == ["doc-alpha", "doc-beta"]
+
+    @pytest.mark.parametrize("matches", [1, 6, 50])
+    def test_scores_stay_below_crewai_consolidation_threshold(self, matches: int) -> None:
+        """Verify no number of matches lifts a rank score to CrewAI's default similarity threshold."""
+        storage = self._make_storage(FakeHindsightClient())
+        storage.save([MemoryRecord(id=f"r{i}", content=f"Note {i}", scope="/s") for i in range(matches)])
+
+        scores = [score for _, score in storage.search(_enc("zzzz"), limit=matches)]
+
+        assert len(scores) == matches
+        assert scores == sorted(set(scores), reverse=True)
+        assert max(scores) < MemoryConfig().consolidation_threshold
+        assert min(scores) > 0.0
+
+    def test_search_returns_only_records_the_other_operations_can_find(self) -> None:
+        """Verify observations and facts without a document never surface as records."""
+        fake = FakeHindsightClient()
+        storage = self._make_storage(fake)
+        storage.save([MemoryRecord(id="doc-1", content="Launch date is November 12", scope="/s")])
+        tags = ["crewai:scope:/s"]
+        fake.banks["test-bank"].facts[:0] = [
+            StoredFact(id="obs-1", fact_type="observation", text="Launch date is in November", tags=tags),
+            StoredFact(id="loose-1", fact_type="world", text="Launch date is fixed", tags=tags),
+        ]
+
+        hits = storage.search(_enc("launch date"), limit=1)
+
+        assert [record.id for record, _ in hits] == ["doc-1"]
+        assert storage.get_record("doc-1") is not None
+        recall = [kwargs for op, kwargs in fake.operations if op == "recall"][-1]
+        assert recall["types"] == ["world", "experience"]
+
+    def test_failed_bank_creation_is_tried_again_on_the_next_save(self) -> None:
+        """Verify the mission still reaches the bank after a first create_bank failure."""
+        fake = FakeHindsightClient()
+        fake.set_failure("create_bank")
+        storage = self._make_storage(fake, mission="Track decisions")
+        storage.save([MemoryRecord(id="a", content="First", scope="/s")])
+        assert fake.banks["test-bank"].mission is None
+
+        fake.clear_failures()
+        storage.save([MemoryRecord(id="b", content="Second", scope="/s")])
+        assert fake.banks["test-bank"].mission == "Track decisions"
+
+        creations = len([op for op, _ in fake.operations if op == "create_bank"])
+        storage.save([MemoryRecord(id="c", content="Third", scope="/s")])
+        assert len([op for op, _ in fake.operations if op == "create_bank"]) == creations
+
+    def test_deleting_a_large_bank_outlasts_the_single_call_limit(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Verify a slow delete finishes and reports its count instead of failing while it goes on."""
+        monkeypatch.setattr(_compat, "_CALL_TIMEOUT_SECONDS", 0.2)
+        fake = FakeHindsightClient()
+        storage = self._make_storage(fake)
+        for batch in ("sync", "async"):
+            storage.save([MemoryRecord(id=f"{batch}-{i}", content=f"Note {i}", scope="/s") for i in range(5)])
+            fake.delete_delay_seconds = 0.08
+
+            deleted = storage.delete() if batch == "sync" else asyncio.run(storage.adelete())
+
+            assert deleted == 5
+            assert fake.banks["test-bank"].documents == {}
+
+        bounded = [kwargs for op, kwargs in fake.operations if op in ("delete_document", "list_documents")]
+        assert {kwargs["request_timeout"] for kwargs in bounded} == {30.0}
 
     def test_privacy_round_trip_from_metadata_and_from_tags_only(self) -> None:
         """Verify private/source fields rebuild from either metadata or privacy tags."""
@@ -360,13 +424,12 @@ class TestHindsightStorage:
         assert loaded.private is True
         assert loaded.source == "agent-ceo"
 
-        # Simulate a consolidated Hindsight observation that carries only the scope/privacy tags (no metadata).
+        # A fact may carry only the scope/privacy tags and no metadata.
         fake.banks["test-bank"].facts = [
             StoredFact(
-                id="obs-1",
-                document_id=None,
-                fact_type="observation",
-                text="Consolidated secret launch date is November 12",
+                id="tag-only",
+                document_id="priv-doc",
+                text="Secret launch date is November 12",
                 metadata=None,
                 tags=["crewai:scope:/exec", "crewai:private", "crewai:source:agent-ceo"],
             )

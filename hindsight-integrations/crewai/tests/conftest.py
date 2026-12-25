@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import atexit
 import os
 import re
@@ -137,9 +138,11 @@ class FakeDocumentsApi:
         """Bind to the parent ``FakeHindsightClient``."""
         self._root = root
 
-    async def get_document(self, bank_id: str, document_id: str) -> DocumentResponse:
+    async def get_document(self, bank_id: str, document_id: str, *, _request_timeout: float) -> DocumentResponse:
         """Return ``DocumentResponse`` or raise ``NotFoundException`` (404)."""
-        self._root._record_op("get_document", bank_id=bank_id, document_id=document_id)
+        self._root._record_op(
+            "get_document", bank_id=bank_id, document_id=document_id, request_timeout=_request_timeout
+        )
         self._root._maybe_fail("get_document")
 
         with self._root._lock:
@@ -148,8 +151,6 @@ class FakeDocumentsApi:
 
         try:
             if self._root.get_delay_seconds > 0:
-                import asyncio
-
                 await asyncio.sleep(self._root.get_delay_seconds)
             with self._root._lock:
                 bank = self._root.banks.get(bank_id)
@@ -173,10 +174,16 @@ class FakeDocumentsApi:
             with self._root._lock:
                 self._root._in_flight_gets -= 1
 
-    async def delete_document(self, bank_id: str, document_id: str) -> DeleteDocumentResponse:
+    async def delete_document(
+        self, bank_id: str, document_id: str, *, _request_timeout: float
+    ) -> DeleteDocumentResponse:
         """Delete a document and its extracted facts, or raise 404 if missing."""
-        self._root._record_op("delete_document", bank_id=bank_id, document_id=document_id)
+        self._root._record_op(
+            "delete_document", bank_id=bank_id, document_id=document_id, request_timeout=_request_timeout
+        )
         self._root._maybe_fail("delete_document")
+        if self._root.delete_delay_seconds > 0:
+            await asyncio.sleep(self._root.delete_delay_seconds)
 
         with self._root._lock:
             bank = self._root.banks.get(bank_id)
@@ -204,6 +211,8 @@ class FakeDocumentsApi:
         end_date: str | None = None,
         limit: int | None = None,
         offset: int | None = None,
+        *,
+        _request_timeout: float,
     ) -> ListDocumentsResponse:
         """Page documents in ``bank_id`` with tag filtering, raising 404 if bank is missing."""
         self._root._record_op(
@@ -213,6 +222,7 @@ class FakeDocumentsApi:
             tags_match=tags_match,
             limit=limit,
             offset=offset,
+            request_timeout=_request_timeout,
         )
         self._root._maybe_fail("list_documents")
 
@@ -267,9 +277,13 @@ class FakeMemoryApi:
         source: str | None = None,
         limit: int | None = None,
         offset: int | None = None,
+        *,
+        _request_timeout: float,
     ) -> ListTagsResponse:
         """List tags across memory units using case-insensitive wildcard matching (like Hindsight)."""
-        self._root._record_op("list_tags", bank_id=bank_id, q=q, limit=limit, offset=offset)
+        self._root._record_op(
+            "list_tags", bank_id=bank_id, q=q, limit=limit, offset=offset, request_timeout=_request_timeout
+        )
         self._root._maybe_fail("list_tags")
 
         with self._root._lock:
@@ -309,6 +323,7 @@ class FakeHindsightClient:
         self.max_page_size = max_page_size
         self.get_delay_seconds: float = 0.0
         self.worker_delay_seconds: float = 0.0
+        self.delete_delay_seconds: float = 0.0
         self._in_flight_gets = 0
         self.max_concurrent_gets = 0
         self._fact_counter = 0
@@ -473,6 +488,7 @@ class FakeHindsightClient:
             "recall",
             bank_id=bank_id,
             query=query,
+            types=types,
             budget=budget,
             max_tokens=max_tokens,
             tags=tags,
@@ -495,7 +511,7 @@ class FakeHindsightClient:
             bank = self.banks.get(bank_id)
             if bank is None:
                 raise NotFoundException(status=404, reason="The bank does not exist.")
-            candidates = list(bank.facts)
+            candidates = [f for f in bank.facts if types is None or f.fact_type in types]
 
         if tag_groups is not None:
             candidates = [f for f in candidates if all(_match_tag_group(f.tags, g) for g in tag_groups)]

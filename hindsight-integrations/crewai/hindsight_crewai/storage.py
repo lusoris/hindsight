@@ -20,7 +20,7 @@ from typing import Any
 from crewai.memory.types import MemoryRecord, ScopeInfo
 from crewai.memory.utils import normalize_scope_path
 
-from ._compat import call_async, call_sync
+from ._compat import call_async, call_async_unbounded, call_sync, call_sync_unbounded
 from .config import HindsightCrewAIConfig, get_config
 from .errors import HindsightError
 from .text_encoder import decode_text
@@ -34,6 +34,18 @@ except metadata.PackageNotFoundError:
 _USER_AGENT = f"hindsight-crewai/{_VERSION}"
 
 _PAGE_SIZE = 100
+
+# Bound on one HTTP request. The document and tag calls take it per call: they ignore the
+# client's own timeout and would otherwise wait five minutes.
+_REQUEST_TIMEOUT_SECONDS = 30.0
+
+# Fact types that carry the document they were extracted from.
+_RECORD_FACT_TYPES = ("world", "experience")
+
+# Score of the best-ranked record. It has to stay below CrewAI's default
+# ``consolidation_threshold`` (0.85), see ``_score_records``.
+_TOP_RANK_SCORE = 0.8
+
 _GET_DOCUMENT_CONCURRENCY = 8
 
 _SCOPE_TAG_PREFIX = "crewai:scope:"
@@ -400,11 +412,17 @@ def _absorb_fact_into_group(group: _MergedFactGroup, fact: Any) -> None:
 
 
 def _merge_recall_results(recall_results: Sequence[Any]) -> list[MemoryRecord]:
-    """Merge recalled facts sharing a ``document_id`` in best-rank order."""
+    """Merge recalled facts sharing a ``document_id`` in best-rank order.
+
+    A fact without a document is dropped. It used to become a record under its own fact ID,
+    which ``get_record``, ``update`` and ``delete`` could then not find.
+    """
     groups: dict[str, _MergedFactGroup] = {}
     for fact in recall_results:
         doc_id = getattr(fact, "document_id", None)
-        key = str(doc_id) if doc_id else str(getattr(fact, "id", None) or "")
+        if not doc_id:
+            continue
+        key = str(doc_id)
         group = groups.get(key)
         if group is None:
             fallback_ts = getattr(fact, "mentioned_at", None) or getattr(fact, "occurred_start", None)
@@ -443,11 +461,18 @@ def _score_records(
     limit: int,
     min_score: float,
 ) -> list[tuple[MemoryRecord, float]]:
-    """Assign strictly descending ``1 - (i + 1) / (n + 1)`` scores (< 1.0) and apply ``min_score``."""
+    """Assign strictly descending rank scores ``0.8 * (1 - i / n)`` and apply ``min_score``.
+
+    The score is a rank position: Hindsight returns records in relevance order.
+    """
+    # CrewAI reads a storage score as similarity: from ``consolidation_threshold`` (0.85 by
+    # default) up, a save hands the found records to an LLM that may rewrite or delete them.
+    # The first version scored ``1 - (i + 1) / (n + 1)``, which passes 0.85 as soon as six
+    # records match, however unrelated they are. Rank positions must stay below that threshold.
     total = len(records)
     scored: list[tuple[MemoryRecord, float]] = []
     for idx, record in enumerate(records):
-        score = 1.0 - (idx + 1) / (total + 1)
+        score = _TOP_RANK_SCORE * (1.0 - idx / total)
         if score < min_score:
             break
         scored.append((record, score))
@@ -571,7 +596,7 @@ class HindsightStorage:
             client = Hindsight(
                 base_url=self._api_url,
                 api_key=self._api_key,
-                timeout=30.0,
+                timeout=_REQUEST_TIMEOUT_SECONDS,
                 user_agent=_USER_AGENT,
             )
             self._local.client = client
@@ -592,11 +617,12 @@ class HindsightStorage:
             if self._verbose:
                 logger.info("Created/updated bank: %s", bank_id)
         except Exception as exc:
-            # Not fatal: retain creates a missing bank, but the mission is then not set.
+            # Not fatal: retain creates a missing bank, but the mission is then not set. The bank
+            # stays unmarked so the next save tries again; marking it here lost the mission for good.
             logger.warning("Bank creation for %s failed: %s", bank_id, exc)
-        finally:
-            with self._bank_lock:
-                self._created_banks.add(bank_id)
+            return
+        with self._bank_lock:
+            self._created_banks.add(bank_id)
 
     def _ensure_bank(self, bank_id: str) -> None:
         """Ensure ``bank_id`` exists by running ``create_bank`` on the worker thread pool."""
@@ -663,6 +689,8 @@ class HindsightStorage:
             "query": query,
             "budget": self._budget,
             "max_tokens": self._max_tokens,
+            # Observations are consolidated across documents, so they belong to no single record.
+            "types": list(_RECORD_FACT_TYPES),
         }
         if tag_filter.tag_groups is not None:
             kwargs["tag_groups"] = tag_filter.tag_groups
@@ -768,7 +796,9 @@ class HindsightStorage:
     async def _get_record_in_worker(self, record_id: str) -> MemoryRecord | None:
         """Fetch one document by ID on the worker thread's persistent event loop."""
         try:
-            doc = await self._get_client().documents.get_document(self._bank_id, record_id)
+            doc = await self._get_client().documents.get_document(
+                self._bank_id, record_id, _request_timeout=_REQUEST_TIMEOUT_SECONDS
+            )
         except Exception as exc:
             if _is_not_found(exc):
                 return None
@@ -793,7 +823,11 @@ class HindsightStorage:
         raw_items: list[Any] = []
         offset = 0
         while True:
-            kwargs: dict[str, Any] = {"limit": _PAGE_SIZE, "offset": offset}
+            kwargs: dict[str, Any] = {
+                "limit": _PAGE_SIZE,
+                "offset": offset,
+                "_request_timeout": _REQUEST_TIMEOUT_SECONDS,
+            }
             if query_tags is not None:
                 kwargs["tags"] = query_tags
                 kwargs["tags_match"] = "any_strict"
@@ -839,7 +873,7 @@ class HindsightStorage:
         deleted = 0
         for doc_id in doc_ids:
             try:
-                await client.documents.delete_document(self._bank_id, doc_id)
+                await client.documents.delete_document(self._bank_id, doc_id, _request_timeout=_REQUEST_TIMEOUT_SECONDS)
                 deleted += 1
             except Exception as exc:
                 if _is_not_found(exc):
@@ -895,7 +929,7 @@ class HindsightStorage:
     ) -> int:
         """Delete records matching all supplied criteria and return the deleted count."""
         try:
-            return call_sync(
+            return call_sync_unbounded(
                 self._delete_in_worker,
                 scope_prefix,
                 categories,
@@ -919,7 +953,7 @@ class HindsightStorage:
     ) -> int:
         """Asynchronously delete records matching all supplied criteria."""
         try:
-            return await call_async(
+            return await call_async_unbounded(
                 self._delete_in_worker,
                 scope_prefix,
                 categories,
@@ -953,7 +987,9 @@ class HindsightStorage:
         async def _fetch_full(header: _DocumentHeader) -> MemoryRecord | None:
             async with semaphore:
                 try:
-                    doc = await client.documents.get_document(self._bank_id, header.doc_id)
+                    doc = await client.documents.get_document(
+                        self._bank_id, header.doc_id, _request_timeout=_REQUEST_TIMEOUT_SECONDS
+                    )
                 except Exception as exc:
                     if _is_not_found(exc):
                         return None
@@ -973,7 +1009,7 @@ class HindsightStorage:
         if limit <= 0 or offset < 0:
             return []
         try:
-            return call_sync(self._list_records_in_worker, scope_prefix, limit, offset)
+            return call_sync_unbounded(self._list_records_in_worker, scope_prefix, limit, offset)
         except HindsightError:
             raise
         except Exception as exc:
@@ -1020,7 +1056,7 @@ class HindsightStorage:
     def get_scope_info(self, scope: str) -> ScopeInfo:
         """Return ``ScopeInfo`` summarizing records under ``scope``."""
         try:
-            return call_sync(self._get_scope_info_in_worker, scope)
+            return call_sync_unbounded(self._get_scope_info_in_worker, scope)
         except HindsightError:
             raise
         except Exception as exc:
@@ -1039,6 +1075,7 @@ class HindsightStorage:
                     q=wildcard,
                     limit=_PAGE_SIZE,
                     offset=offset,
+                    _request_timeout=_REQUEST_TIMEOUT_SECONDS,
                 )
             except Exception as exc:
                 if _is_not_found(exc):
@@ -1071,7 +1108,7 @@ class HindsightStorage:
     def list_scopes(self, parent: str = "/") -> list[str]:
         """Return sorted immediate child scope paths directly under ``parent``."""
         try:
-            return call_sync(self._list_scopes_in_worker, parent)
+            return call_sync_unbounded(self._list_scopes_in_worker, parent)
         except HindsightError:
             raise
         except Exception as exc:
@@ -1090,7 +1127,7 @@ class HindsightStorage:
     def list_categories(self, scope_prefix: str | None = None) -> dict[str, int]:
         """Return category-to-record-count mapping within ``scope_prefix``."""
         try:
-            return call_sync(self._list_categories_in_worker, scope_prefix)
+            return call_sync_unbounded(self._list_categories_in_worker, scope_prefix)
         except HindsightError:
             raise
         except Exception as exc:
@@ -1105,7 +1142,7 @@ class HindsightStorage:
     def count(self, scope_prefix: str | None = None) -> int:
         """Return total number of records in ``scope_prefix`` (and subscopes)."""
         try:
-            return call_sync(self._count_in_worker, scope_prefix)
+            return call_sync_unbounded(self._count_in_worker, scope_prefix)
         except HindsightError:
             raise
         except Exception as exc:

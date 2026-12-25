@@ -165,6 +165,14 @@ agent = Agent(
 
 When the agent calls this tool, it gets a synthesized, contextual answer based on all relevant memories rather than raw fact snippets.
 
+## Limits
+
+- **Search returns extracted facts.** The content of a found record is what Hindsight extracted from the saved text, not the text itself. `get_record` and `list_records` return the saved text.
+- **Scores are rank positions.** The best match always scores 0.8 and the rest fall evenly towards 0, so a score or `min_score` says nothing about how relevant a record is.
+- **Recall is bounded.** `max_tokens` caps the result, so a search can return fewer records than `limit`, and the server shortens very long queries.
+- **Observations are not records.** Hindsight consolidates them across documents, so `search` leaves them out. `HindsightReflectTool` uses them.
+- **Deleting covers the whole bank.** `reset()` deletes the bank, and `delete()` without criteria deletes every document in it, including data that other applications stored there. Give CrewAI its own bank.
+
 ## Migrating from ExternalMemory
 
 CrewAI 1.10 removed `ExternalMemory` and `crewai.memory.storage.interface.Storage` in favor of unified `Memory` and `StorageBackend`. This package requires CrewAI 1.15.42 or later, the first release that installs without `chromadb`.
