@@ -1,6 +1,6 @@
 """CrewAI Tool for Hindsight reflect operations.
 
-Since CrewAI's Storage interface only has save/search/reset,
+CrewAI's StorageBackend protocol handles record persistence and search;
 reflect is exposed as a Tool that agents can call explicitly.
 """
 

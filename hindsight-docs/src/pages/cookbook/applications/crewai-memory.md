@@ -91,7 +91,7 @@ python research_crew.py --reset
 ### 1. Configure Hindsight
 
 ```python
-from hindsight_crewai import configure, HindsightStorage
+from hindsight_crewai import HindsightMemory, HindsightStorage, configure
 
 configure(hindsight_api_url="http://localhost:8888", verbose=True)
 
@@ -121,12 +121,10 @@ researcher = Agent(
 ### 3. Wire Up the Crew
 
 ```python
-from crewai.memory.external.external_memory import ExternalMemory
-
 crew = Crew(
     agents=[researcher, writer],
     tasks=[research_task, summary_task],
-    external_memory=ExternalMemory(storage=storage),
+    memory=HindsightMemory(storage=storage),
 )
 
 crew.kickoff()
@@ -147,23 +145,16 @@ CrewAI automatically:
 
 ### Per-Agent Memory Banks
 
-Give each agent isolated memory:
+Give each agent isolated memory by passing a dedicated `HindsightMemory` to `Agent`:
 
 ```python
-storage = HindsightStorage(
-    bank_id="my-crew",
-    per_agent_banks=True,  # "my-crew-researcher", "my-crew-writer"
-)
-```
-
-### Custom Bank Resolver
-
-Full control over bank naming:
-
-```python
-storage = HindsightStorage(
-    bank_id="my-crew",
-    bank_resolver=lambda base, agent: f"{base}-{agent.lower()}" if agent else base,
+researcher = Agent(
+    role="Researcher",
+    goal="Research topics thoroughly",
+    backstory="...",
+    memory=HindsightMemory(
+        storage=HindsightStorage(bank_id="my-crew-researcher")
+    ),
 )
 ```
 
@@ -175,7 +166,6 @@ storage = HindsightStorage(
 | `mission` | `None` | Guide how Hindsight organizes memories |
 | `budget` | `"mid"` | Recall budget: low/mid/high |
 | `max_tokens` | `4096` | Max tokens for recall results |
-| `per_agent_banks` | `False` | Isolate memory per agent |
 | `tags` | `None` | Tags applied when storing |
 | `verbose` | `False` | Enable logging |
 

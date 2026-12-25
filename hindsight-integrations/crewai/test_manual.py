@@ -10,9 +10,15 @@ Usage:
 """
 
 from crewai import Agent, Crew, Task
-from crewai.memory.external.external_memory import ExternalMemory
+from crewai.memory.types import MemoryRecord
 
-from hindsight_crewai import HindsightReflectTool, HindsightStorage, configure
+from hindsight_crewai import (
+    HindsightMemory,
+    HindsightReflectTool,
+    HindsightStorage,
+    HindsightTextEncoder,
+    configure,
+)
 
 BANK_ID = "crewai-test"
 HINDSIGHT_URL = "http://localhost:8888"
@@ -25,6 +31,8 @@ storage = HindsightStorage(
     bank_id=BANK_ID,
     mission="Track research findings and summaries for a software team.",
 )
+memory = HindsightMemory(storage=storage)
+encoder = HindsightTextEncoder()
 
 reflect_tool = HindsightReflectTool(bank_id=BANK_ID, budget="mid")
 
@@ -32,13 +40,22 @@ reflect_tool = HindsightReflectTool(bank_id=BANK_ID, budget="mid")
 
 print("=== SMOKE TEST: save/search/reset ===\n")
 
-storage.save("Python is great for data science", metadata={"task": "research"}, agent="Tester")
+storage.save(
+    [
+        MemoryRecord(
+            content="Python is great for data science",
+            scope="/research",
+            categories=["languages"],
+            metadata={"task": "research"},
+        )
+    ]
+)
 print("Saved memory.")
 
-results = storage.search("What programming languages are useful?")
+results = storage.search(encoder(["What programming languages are useful?"])[0], scope_prefix="/research")
 print(f"Search returned {len(results)} result(s):")
-for r in results:
-    print(f"  - [{r['score']}] {r['context']}")
+for record, score in results:
+    print(f"  - [{score:.3f}] {record.content}")
 
 print()
 
@@ -63,7 +80,7 @@ writer = Agent(
 )
 
 research_task = Task(
-    description=("Research the benefits of functional programming. List at least 3 key benefits with examples."),
+    description="Research the benefits of functional programming. List at least 3 key benefits with examples.",
     expected_output="A list of functional programming benefits with examples.",
     agent=researcher,
 )
@@ -77,7 +94,7 @@ summary_task = Task(
 crew = Crew(
     agents=[researcher, writer],
     tasks=[research_task, summary_task],
-    external_memory=ExternalMemory(storage=storage),
+    memory=memory,
     verbose=True,
 )
 
@@ -100,7 +117,7 @@ recall_task = Task(
 crew2 = Crew(
     agents=[researcher],
     tasks=[recall_task],
-    external_memory=ExternalMemory(storage=storage),
+    memory=memory,
     verbose=True,
 )
 
