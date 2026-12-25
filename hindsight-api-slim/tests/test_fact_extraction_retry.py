@@ -293,6 +293,76 @@ async def test_missing_facts_key_retries_with_correction():
     assert retry_messages[-1] == {"role": "user", "content": _ENVELOPE_CORRECTION}
 
 
+# One fixture per malformation class recorded from a live deployment whose tool parser
+# returned ``facts`` as text.
+_FACT = '{"what": "%s", "when": "N/A", "where": "N/A", "who": "N/A", "why": "N/A", "fact_type": "world"}'
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (f"[{_FACT % 'a'}, {_FACT % 'b'}]", ["a", "b"]),
+        (f"[{_FACT % 'a'}, {_FACT % 'b'},]", ["a", "b"]),
+        (f"[{_FACT % 'a'}}}, {_FACT % 'b'}]", ["a", "b"]),
+        # The structural repair alone keeps only the last of these arrays.
+        (f"[{_FACT % 'a'}][{_FACT % 'b'}]", ["a", "b"]),
+        (f"[{_FACT % 'a'}]\n[]\n[{_FACT % 'b'}]", ["a", "b"]),
+        (_FACT % "a", ["a"]),
+    ],
+    ids=["valid", "trailing-comma", "extra-brace", "concatenated-arrays", "arrays-on-lines", "lone-object"],
+)
+def test_stringified_facts_are_decoded(raw, expected):
+    """A ``facts`` value that arrives as JSON text is decoded, other keys are kept."""
+    from hindsight_api.engine.retain.fact_extraction import _coerce_fact_response
+
+    coerced = _coerce_fact_response({"facts": raw, "extra": 1})
+
+    assert coerced is not None
+    assert [fact["what"] for fact in coerced["facts"]] == expected
+    assert coerced["extra"] == 1
+
+
+@pytest.mark.parametrize("raw", ["[]", " [ ] "])
+def test_stringified_empty_array_is_an_empty_extraction(raw):
+    """An empty array sent as text still means "nothing to extract"."""
+    from hindsight_api.engine.retain.fact_extraction import _coerce_fact_response
+
+    assert _coerce_fact_response({"facts": raw}) == {"facts": []}
+
+
+@pytest.mark.parametrize("raw", ["", "no facts were found", "[", '["a", "b"]', "42", "[] 42"])
+def test_text_without_a_facts_array_is_a_broken_envelope(raw):
+    """Text that holds no facts must not pass as an empty extraction."""
+    from hindsight_api.engine.retain.fact_extraction import _coerce_fact_response
+
+    assert _coerce_fact_response({"facts": raw}) is None
+
+
+@pytest.mark.asyncio
+async def test_stringified_facts_need_no_second_call():
+    """Decodable text is accepted on the first attempt instead of being re-asked."""
+    from hindsight_api.engine.retain.fact_extraction import _extract_facts_from_chunk
+
+    llm_config = _make_llm_config(mock_response={"facts": f"[{_FACT % 'Alice visited Paris'},]"})
+    with patch(
+        "hindsight_api.engine.retain.fact_extraction._build_extraction_prompt_and_schema",
+        return_value=ExtractionPrompt(system_prompt="system prompt", response_schema=MagicMock()),
+    ):
+        facts, _usage = await _extract_facts_from_chunk(
+            chunk="Alice visited Paris in 2023.",
+            chunk_index=0,
+            total_chunks=1,
+            event_date=datetime(2023, 1, 1, tzinfo=timezone.utc),
+            context="",
+            llm_config=llm_config,
+            config=_make_config(llm_max_retries=3, retain_llm_max_retries=None),
+            agent_name="test-agent",
+        )
+
+    assert [fact.fact for fact in facts] == ["Alice visited Paris"]
+    assert llm_config.call.call_count == 1
+
+
 @pytest.mark.asyncio
 async def test_missing_facts_key_on_every_attempt_raises():
     """A model that never returns the envelope fails loudly, never commits 0 facts."""

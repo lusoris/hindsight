@@ -1092,3 +1092,60 @@ async def test_batch_api_sanitizes_model_authored_text(mock_llm_config, hindsigh
     assert facts[0].fact_text.encode("utf-8")  # raised UnicodeEncodeError before the fix
     assert "Alex laughed" in facts[0].fact_text
     assert facts[0].entities == ["Alex"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("facts_text", "expected_facts", "expected_errors"),
+    [
+        ('[{"what": "Alice visited Paris", "fact_type": "world"},]', 1, []),
+        ("no facts were found", 0, ["chunk_0: LLM reply had no top-level 'facts' list (dict)"]),
+    ],
+    ids=["repairable", "unrepairable"],
+)
+async def test_batch_api_handles_stringified_facts(
+    mock_llm_config, test_contents, hindsight_config, facts_text, expected_facts, expected_errors
+):
+    """A ``facts`` value sent as text is decoded; text without facts is an extraction
+    error, because the batch path cannot re-ask and would otherwise report 0 facts."""
+    mock_llm_config._provider_impl.supports_batch_api = AsyncMock(return_value=True)
+    mock_llm_config._provider_impl.submit_batch = AsyncMock(return_value={"batch_id": "batch_string_facts"})
+    mock_llm_config._provider_impl.get_batch_status = AsyncMock(
+        return_value={"status": "completed", "request_counts": {"total": 1, "completed": 1, "failed": 0}}
+    )
+    mock_llm_config._provider_impl.retrieve_batch_results = AsyncMock(
+        return_value=[
+            {
+                "custom_id": "chunk_0",
+                "response": {
+                    "body": {
+                        "choices": [{"message": {"content": json.dumps({"facts": facts_text})}}],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+                    }
+                },
+            }
+        ]
+    )
+
+    recorded = []
+
+    async def _capture(pool, operation_id, schema, errors):
+        """Keep the messages that would be written to the operation."""
+        recorded.extend(errors.sample)
+
+    with patch(
+        "hindsight_api.engine.retain.fact_extraction._write_batch_extraction_errors",
+        side_effect=_capture,
+    ):
+        extraction = await extract_facts_from_contents_batch_api(
+            contents=[test_contents[0]],
+            llm_config=mock_llm_config,
+            config=hindsight_config,
+            pool=None,
+            operation_id=None,
+            schema=None,
+        )
+
+    assert len(extraction.facts) == expected_facts
+    assert extraction.chunks[0].fact_count == expected_facts
+    assert recorded == expected_errors

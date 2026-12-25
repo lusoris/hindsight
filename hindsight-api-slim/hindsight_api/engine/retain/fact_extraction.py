@@ -2018,15 +2018,72 @@ _ENVELOPE_CORRECTION = (
 )
 
 
+def _split_json_values(text: str) -> list[str]:
+    """Split text made of complete JSON values written back to back.
+
+    Returns the text unsplit when any part of it is not valid JSON.
+    """
+    decoder = json.JSONDecoder(strict=False)
+    parts: list[str] = []
+    rest = text.strip()
+    while rest:
+        try:
+            _, end = decoder.raw_decode(rest)
+        except json.JSONDecodeError:
+            return [text]
+        parts.append(rest[:end])
+        rest = rest[end:].lstrip()
+    return parts or [text]
+
+
+def _decode_stringified_facts(raw: str) -> list[dict[str, Any]] | None:
+    """Decode a ``facts`` value that arrived as JSON text instead of an array.
+
+    Forced-tool structured output sends the schema as tool parameters, so the
+    serving stack's tool parser decides the shape of ``facts``. A parser that cannot
+    type the argument returns the generated text, which is usually malformed JSON.
+
+    Returns None when the text holds no facts array, so the caller treats the reply
+    as a broken envelope: re-asked when streaming, recorded as an error in a batch.
+    An empty array counts only when the text says so literally. The structural repair
+    also yields ``[]`` for a cut-off array, and that must not pass as "no facts".
+
+    Arrays written back to back are decoded one by one and joined, because the repair
+    keeps only the last of them and would drop the other facts without an error.
+    """
+    parts = _split_json_values(raw)
+    if len(parts) > 1:
+        decoded_parts = [_decode_stringified_facts(part) for part in parts]
+        if any(part is None for part in decoded_parts):
+            return None
+        return [fact for part in decoded_parts for fact in part or []]
+    try:
+        decoded = parse_llm_json(raw)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(decoded, dict):
+        decoded = [decoded]
+    if not isinstance(decoded, list) or not all(isinstance(item, dict) for item in decoded):
+        return None
+    if not decoded and "".join(raw.split()) != "[]":
+        return None
+    return decoded
+
+
 def _coerce_fact_response(response: Any) -> dict[str, Any] | None:
     """Accept the schema wrapper, or a recoverable top-level facts array.
 
     A dict without a top-level ``facts`` list is a broken envelope, not an empty
     extraction: reading it as ``[]`` would commit the document with 0 facts and
     report success (#5582). Only an explicit ``{"facts": []}`` means "nothing here".
+    A ``facts`` value that is JSON text is decoded first.
     """
     if isinstance(response, dict):
-        return response if isinstance(response.get("facts"), list) else None
+        facts = response.get("facts")
+        if isinstance(facts, str):
+            facts = _decode_stringified_facts(facts)
+            return None if facts is None else {**response, "facts": facts}
+        return response if isinstance(facts, list) else None
     if isinstance(response, list) and all(isinstance(item, dict) for item in response):
         return {"facts": response}
     return None
