@@ -340,7 +340,7 @@ def sanitize_value(value: Any) -> Any:
 _JSON_CONTROL_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t", "\b": "\\b", "\f": "\\f"}
 
 
-def _escape_control_chars_in_json(text: str) -> str:
+def escape_control_chars_in_json(text: str) -> str:
     """Make raw control characters inside JSON string values parseable.
 
     ``json.loads`` rejects an unescaped control character in a string. Models
@@ -439,7 +439,7 @@ def parse_llm_json(raw: str) -> Any:
         # with a space silently welds a markdown table or list onto one line
         # (#3361). Control characters *outside* a string are noise and are
         # dropped, since nothing meaningful can sit between JSON tokens.
-        cleaned = _escape_control_chars_in_json(text)
+        cleaned = escape_control_chars_in_json(text)
 
     try:
         return sanitize_value(json.loads(cleaned))

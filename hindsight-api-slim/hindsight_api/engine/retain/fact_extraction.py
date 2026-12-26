@@ -5,16 +5,19 @@ Extracts semantic facts, entities, and temporal information from text.
 Uses the LLMConfig wrapper for all LLM calls.
 """
 
+import ast
 import asyncio
 import json
 import logging
 import re
+from collections import Counter
 from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
+from json_repair import repair_json
 from pydantic import BaseModel, ConfigDict, Field, create_model, field_validator
 
 from ..llm_interface import (
@@ -26,6 +29,7 @@ from ..llm_interface import (
 from ..llm_wrapper import (
     AnyLLMProvider,
     OutputTooLongError,
+    escape_control_chars_in_json,
     parse_llm_json,
     sanitize_llm_output,
     sanitize_value,
@@ -2019,6 +2023,54 @@ _ENVELOPE_CORRECTION = (
 )
 
 
+# The closing quote is optional: requiring it makes the search start over at every quote
+# inside an unterminated string, which is quadratic. Decoding refuses such a string later.
+_JSON_STRING = r'"(?:[^"\\]|\\.)*"?'
+_JSON_STRING_OR_BRACKET = re.compile(_JSON_STRING + r"|[\[\]{}]", re.DOTALL)
+_JSON_SCALAR = re.compile(_JSON_STRING + r"|[^\s\[\]{},:]+", re.DOTALL)
+_JSON_WHITESPACE = re.compile(r"\s*")
+_JSON_OPENERS = {"]": "[", "}": "{"}
+# Only for text that already parsed, so every string is terminated and the search stays linear.
+_PYTHON_STRING = re.compile(r"""'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*\"""", re.DOTALL)
+
+# Keys that carry the text of a fact, in the current and in older schemas.
+_FACT_TEXT_KEYS = frozenset({"what", "factual_core", "text"})
+# Keys that only a fact has. "text" is not one of them, entities have it too.
+_FACT_ONLY_KEYS = frozenset({"what", "factual_core", "fact_type"})
+
+
+class _DecodedFact(BaseModel):
+    """A fact decoded from text, checked only as far as the callers rely on it.
+
+    The callers join these texts and loop over these lists without a guard, so a wrong type
+    there would end a whole batch. Every other field stays as sent, because the callers
+    validate those themselves and the label fields differ per bank.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    what: str | None = None
+    factual_core: str | None = None
+    text: str | None = None
+    why: str | None = None
+    causal_relations: list[Any] | None = None
+    from_attachments: list[Any] | None = None
+
+    @property
+    def names_a_text(self) -> bool:
+        """Whether a key for the text is present, even when it is empty."""
+        return not _FACT_TEXT_KEYS.isdisjoint(self.model_fields_set)
+
+    @property
+    def has_text(self) -> bool:
+        """Whether the callers find a text to store, by their rule for empty values."""
+        return any(text and text.upper() != "N/A" for text in (self.what, self.factual_core, self.text))
+
+    def without_causal_links(self) -> "_DecodedFact":
+        """A copy without links, for when the position of their target is not certain."""
+        return self.model_copy(update={"causal_relations": None})
+
+
 def _split_json_values(text: str) -> list[str]:
     """Split text made of complete JSON values written back to back.
 
@@ -2026,103 +2078,184 @@ def _split_json_values(text: str) -> list[str]:
     """
     decoder = json.JSONDecoder(strict=False)
     parts: list[str] = []
-    rest = text.strip()
-    while rest:
+    start = _JSON_WHITESPACE.match(text).end()
+    while start < len(text):
         try:
-            _, end = decoder.raw_decode(rest)
+            _, end = decoder.raw_decode(text, start)
         except json.JSONDecodeError:
             return [text]
-        parts.append(rest[:end])
-        rest = rest[end:].lstrip()
+        parts.append(text[start:end])
+        start = _JSON_WHITESPACE.match(text, end).end()
     return parts or [text]
 
 
 def _holds_one_finished_json_value(text: str) -> bool:
     """Whether the brackets of malformed JSON text open and close exactly one value.
 
-    The structural repair never fails: it closes a cut-off array and keeps only the
-    last of several values, and both lose facts without an error. So the text itself
-    has to show that nothing is missing. A surplus closing bracket is ignored, and a
-    closing bracket also ends the unclosed values inside its own, because the repair
-    handles both without losing a fact.
+    Tells a complete reply from one that was cut off, which the structural repair would
+    close silently. A surplus closing bracket is ignored, and a closing bracket also ends
+    the unclosed values inside its own.
     """
     open_brackets: list[str] = []
-    in_string = False
-    escaped = False
+    # Counted besides the stack, because searching the stack is quadratic on a looping model's output.
+    open_counts = {"[": 0, "{": 0}
     finished = False
-    for char in text:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-        elif char == '"':
-            in_string = True
-        elif char in "[{":
+    for match in _JSON_STRING_OR_BRACKET.finditer(text):
+        token = match.group()
+        if token in open_counts:
             if finished:
                 return False
-            open_brackets.append(char)
-        elif char in "]}":
-            opener = "[" if char == "]" else "{"
-            if opener in open_brackets:
-                while open_brackets.pop() != opener:
-                    pass
-                finished = not open_brackets
-    return finished and not in_string
+            open_brackets.append(token)
+            open_counts[token] += 1
+        elif token in _JSON_OPENERS and open_counts[_JSON_OPENERS[token]]:
+            closed = None
+            while closed != _JSON_OPENERS[token]:
+                closed = open_brackets.pop()
+                open_counts[closed] -= 1
+            finished = not open_brackets
+    return finished
 
 
-def _decode_stringified_facts(raw: str) -> list[dict[str, Any]] | None:
+def _decoding_is_lossless(text: str, decoded: Any) -> bool:
+    """Whether decoded JSON holds exactly the keys and values that the text spells out.
+
+    The structural repair never fails. On some malformations it drops everything up to
+    the next bracket, whole facts included. Checking only that the brackets close did not
+    catch that. Valid JSON can lose a fact too: without the brackets between two facts they
+    are one object, where the second "what" replaces the first.
+    """
+    written: Counter[str] = Counter()
+    for match in _JSON_SCALAR.finditer(text):
+        # Raises on anything that is no JSON scalar, such as a bare word or a stray quote.
+        written[json.dumps(json.loads(match.group()))] += 1
+
+    kept: Counter[str] = Counter()
+    pending: list[Any] = [decoded]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            kept.update(json.dumps(key) for key in value)
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        else:
+            kept[json.dumps(value)] += 1
+    return written == kept
+
+
+def _buries_a_fact(decoded: Any, facts: list[Any]) -> bool:
+    """Whether a decoded value holds a fact anywhere but in its list of facts.
+
+    The callers read only the list, so such a fact would be lost without an error. The repair
+    writes some facts into the one before them, and a model can misplace a bracket in text
+    that parses, so this holds for every decoded text and not only for repaired text.
+    """
+    listed = {id(fact) for fact in facts}
+    pending: list[Any] = [decoded]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            if id(value) not in listed and not _FACT_ONLY_KEYS.isdisjoint(value):
+                return True
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+    return False
+
+
+def _parse_python_literal(text: str) -> Any:
+    """Parse the Python spelling of JSON, with single quotes, or return None.
+
+    Handled apart from the repair, whose checks only know double quotes: a bracket inside a
+    single-quoted text would count as structure. This parser is exact and refuses cut-off text.
+    """
+    try:
+        tree = ast.parse(text, mode="eval")
+        value = ast.literal_eval(tree)
+    # TypeError: "{[]}" reads as a set, which cannot hold a list.
+    except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+        return None
+    # Python joins adjacent strings, so a missing comma would merge two values into one.
+    if re.search(r"""["']\s*["']""", _PYTHON_STRING.sub('"', text)):
+        return None
+    # A repeated key keeps only its last value, see _decoding_is_lossless.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict) and len({ast.dump(key) for key in node.keys if key}) < len(node.keys):
+            return None
+    return value
+
+
+def _decode_stringified_facts(raw: str) -> list[_DecodedFact] | None:
     """Decode a ``facts`` value that arrived as JSON text instead of an array.
 
-    Forced-tool structured output sends the schema as tool parameters, so the
+    Structured output is requested as a forced tool call on some providers, so the
     serving stack's tool parser decides the shape of ``facts``. A parser that cannot
     type the argument returns the generated text, which is usually malformed JSON.
 
     Returns None when the text holds no complete facts array, so the caller treats the
     reply as a broken envelope: re-asked when streaming, recorded as an error in a batch.
-    An empty array counts only when the whole text is one literal ``[]``.
+    Malformed text is repaired, but the result counts only when nothing was lost.
 
     Arrays written back to back are decoded one by one and joined, because the repair
-    keeps only the last of them and would drop the other facts without an error.
+    keeps only the last of them.
     """
     # The fence has to go first: it hides back-to-back arrays from the split.
-    text = strip_json_fence(raw)
+    text = escape_control_chars_in_json(strip_json_fence(raw))
     # Besides JSONDecodeError the decoder raises RecursionError on deep nesting and a
     # plain ValueError on an integer with too many digits. Escaping from here, either
     # one would end a batch before the results of its other chunks are read.
+    repaired = False
     try:
         parts = _split_json_values(text)
         if len(parts) > 1:
             return _join_fact_arrays([_decode_stringified_facts(part) for part in parts])
-        if not _holds_one_finished_json_value(text):
+        try:
+            decoded = json.loads(text)
+            if not _decoding_is_lossless(text, decoded):
+                return None
+        except json.JSONDecodeError:
+            decoded = _parse_python_literal(text)
+            if decoded is None:
+                if not _holds_one_finished_json_value(text):
+                    return None
+                decoded = repair_json(text, return_objects=True)
+                if not decoded or not _decoding_is_lossless(text, decoded):
+                    return None
+                repaired = True
+        entries = decoded
+        if isinstance(decoded, dict):
+            if isinstance(decoded.get("facts"), list):
+                # The whole reply was written into its own "facts" argument. The repair can
+                # write a fact beside that list, where nothing reads it.
+                entries = None if repaired else decoded["facts"]
+            elif not _FACT_TEXT_KEYS.isdisjoint(decoded):
+                entries = [decoded]
+        if not isinstance(entries, list) or _buries_a_fact(decoded, entries):
             return None
-        decoded = parse_llm_json(text)
+        # A ValidationError is a ValueError: one entry of the wrong shape refuses the reply.
+        facts = [_DecodedFact.model_validate(item) for item in sanitize_value(entries)]
     except (ValueError, RecursionError):
         return None
-    if isinstance(decoded, dict):
-        decoded = [decoded]
-    if not isinstance(decoded, list) or not all(isinstance(item, dict) for item in decoded):
-        return None
-    if not decoded and "".join(text.split()) != "[]":
-        return None
-    return decoded
+    if repaired and not all(fact.names_a_text for fact in facts):
+        # The repair split a fact in two, which moves every later position. The entry
+        # without a text is reported by the callers.
+        return [fact.without_causal_links() for fact in facts]
+    return facts
 
 
-def _join_fact_arrays(arrays: list[list[dict[str, Any]] | None]) -> list[dict[str, Any]] | None:
+def _join_fact_arrays(arrays: list[list[_DecodedFact] | None]) -> list[_DecodedFact] | None:
     """Join the facts of back-to-back arrays, or None when one is unreadable or all are empty.
 
     Causal links are kept for the first array only. They name their target by position,
     and nothing says whether a later array counts from its own start or from the first
     fact of the reply, so keeping them could store a link to the wrong fact.
     """
-    joined: list[dict[str, Any]] = []
+    joined: list[_DecodedFact] = []
     for facts in arrays:
         if facts is None:
             return None
         if joined:
-            facts = [{key: value for key, value in fact.items() if key != "causal_relations"} for fact in facts]
+            facts = [fact.without_causal_links() for fact in facts]
         joined.extend(facts)
     return joined or None
 
@@ -2138,8 +2271,14 @@ def _coerce_fact_response(response: Any) -> dict[str, Any] | None:
     if isinstance(response, dict):
         facts = response.get("facts")
         if isinstance(facts, str):
-            facts = _decode_stringified_facts(facts)
-            return None if facts is None else {**response, "facts": facts}
+            decoded = _decode_stringified_facts(facts)
+            if decoded is None:
+                return None
+            # Facts that all name an empty text would be skipped one by one, and the chunk
+            # would replace its earlier facts with none. Verbatim replies name no text at all.
+            if any(fact.names_a_text for fact in decoded) and not any(fact.has_text for fact in decoded):
+                return None
+            return {**response, "facts": [fact.model_dump(exclude_unset=True) for fact in decoded]}
         return response if isinstance(facts, list) else None
     if isinstance(response, list) and all(isinstance(item, dict) for item in response):
         return {"facts": response}
@@ -2278,6 +2417,9 @@ async def _extract_facts_from_chunk(
 
             # Lenient parsing of facts from raw JSON
             chunk_facts = []
+            # Position in the reply -> position in chunk_facts. Causal links name the first, storage
+            # reads the second, and they differ as soon as one fact is skipped.
+            kept_positions: dict[int, int] = {}
             has_malformed_facts = False
             # Keys the model actually put on the facts it sent, for the repair re-ask
             # and the final error. Collected per attempt, not cumulatively: the
@@ -2496,17 +2638,19 @@ async def _extract_facts_from_chunk(
                             if target_idx is None or relation_type is None:
                                 continue
 
-                            # Validate: target_index must be < current fact index
-                            if target_idx < 0 or target_idx >= i:
+                            # Only earlier facts that were kept have a position here.
+                            kept_idx = kept_positions.get(target_idx) if isinstance(target_idx, int) else None
+                            if kept_idx is None:
                                 logger.debug(
-                                    f"Invalid target_index {target_idx} for fact {i} (must be 0 to {i - 1}). Skipping."
+                                    f"Invalid target_index {target_idx} for fact {i} "
+                                    f"(must name an earlier fact that was kept). Skipping."
                                 )
                                 continue
 
                             try:
                                 validated_relations.append(
                                     CausalRelation(
-                                        target_fact_index=target_idx,
+                                        target_fact_index=kept_idx,
                                         relation_type=relation_type,
                                     )
                                 )
@@ -2526,6 +2670,7 @@ async def _extract_facts_from_chunk(
                 # Build Fact model instance
                 try:
                     fact = Fact(fact=combined_text, fact_type=fact_type, **fact_data)
+                    kept_positions[i] = len(chunk_facts)
                     chunk_facts.append(fact)
                 except Exception as e:
                     logger.error(f"Failed to create Fact model for fact {i}: {e}")
@@ -3310,6 +3455,9 @@ async def extract_facts_from_contents_batch_api(
         # Parse facts (reuse existing logic from _extract_facts_from_chunk)
         raw_facts = extraction_response_json.get("facts", [])
         chunk_facts = []
+        # Position in the reply -> position in chunk_facts. Causal links name the first, storage
+        # reads the second, and they differ as soon as one fact is skipped.
+        kept_positions: dict[int, int] = {}
 
         for i, llm_fact in enumerate(raw_facts):
             if not isinstance(llm_fact, dict):
@@ -3466,12 +3614,13 @@ async def extract_facts_from_contents_batch_api(
 
                         if target_idx is None or relation_type is None:
                             continue
-                        if target_idx < 0 or target_idx >= i:
+                        kept_idx = kept_positions.get(target_idx) if isinstance(target_idx, int) else None
+                        if kept_idx is None:
                             continue
 
                         try:
                             validated_relations.append(
-                                CausalRelation(target_fact_index=target_idx, relation_type=relation_type)
+                                CausalRelation(target_fact_index=kept_idx, relation_type=relation_type)
                             )
                         except Exception:
                             pass
@@ -3488,6 +3637,7 @@ async def extract_facts_from_contents_batch_api(
 
             try:
                 fact = Fact(fact=combined_text, fact_type=fact_type, **fact_data)
+                kept_positions[i] = len(chunk_facts)
                 chunk_facts.append(fact)
             except Exception as e:
                 message = f"{custom_id}: failed to create Fact model for fact {i}: {e}"
