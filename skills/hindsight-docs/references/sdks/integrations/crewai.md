@@ -167,11 +167,13 @@ When the agent calls this tool, it gets a synthesized, contextual answer based o
 
 ## Limits
 
-- **Search returns extracted facts.** The content of a found record is what Hindsight extracted from the saved text, not the text itself. `get_record` and `list_records` return the saved text.
+- **Search returns extracted facts.** The content of a found record is what Hindsight extracted from the saved text, not the text itself. `get_record` and `list_records` return the saved text, and raise `HindsightError` when the server or bank does not keep document texts (`store_document_text` off).
 - **Scores are rank positions.** The best match always scores 0.8 and the rest fall evenly towards 0, so a score or `min_score` says nothing about how relevant a record is.
 - **Recall is bounded.** `max_tokens` caps the result, so a search can return fewer records than `limit`, and the server shortens very long queries.
 - **Observations are not records.** Hindsight consolidates them across documents, so `search` leaves them out. `HindsightReflectTool` uses them.
-- **Deleting covers the whole bank.** `reset()` deletes the bank, and `delete()` without criteria deletes every document in it, including data that other applications stored there. Give CrewAI its own bank.
+- **Only CrewAI's recall hides private records.** `Memory.recall` leaves out private records of another source. `HindsightReflectTool` answers from everything in its bank, and `list_records` returns private records too. Use separate banks where one agent must not learn what another stored.
+- **Deleting covers the whole bank.** `reset()` deletes the bank, and `delete()` without criteria deletes every document in it, including data that other applications stored there. Their documents count as scope `/`, so `forget(older_than=...)` without a scope deletes their old ones as well. Give CrewAI its own bank.
+- **A save waits for the server.** The server extracts the facts before it answers, for up to 300 seconds per save. After a timeout the server may still store the records, and remembering the same text again creates new ones.
 
 ## Migrating from ExternalMemory
 

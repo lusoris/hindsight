@@ -22,7 +22,7 @@ from crewai.memory.utils import normalize_scope_path
 
 from ._compat import call_async, call_async_unbounded, call_sync, call_sync_unbounded
 from .config import HindsightCrewAIConfig, get_config
-from .errors import HindsightError
+from .errors import HindsightError, describe_error
 from .text_encoder import decode_text
 
 logger = logging.getLogger(__name__)
@@ -38,6 +38,11 @@ _PAGE_SIZE = 100
 # Bound on one HTTP request. The document and tag calls take it per call: they ignore the
 # client's own timeout and would otherwise wait five minutes.
 _REQUEST_TIMEOUT_SECONDS = 30.0
+
+# Bound on one retain request, the client's own default. The server extracts the facts of all
+# records of a save with an LLM before it answers. With the 30 seconds above, a large save failed
+# for the caller while the server went on storing it.
+_RETAIN_TIMEOUT_SECONDS = 300.0
 
 # Fact types that carry the document they were extracted from.
 _RECORD_FACT_TYPES = ("world", "experience")
@@ -343,13 +348,20 @@ def _record_from_attributes(record_id: str, content: str, attrs: _RecordAttribut
 
 def _record_from_document(doc: Any) -> MemoryRecord:
     """Convert a Hindsight ``DocumentResponse`` into a ``MemoryRecord``."""
+    if doc.original_text is None:
+        # An empty record would look valid, and CrewAI's ``Memory.update`` saves the content it
+        # read back: the empty text would replace the document and its facts.
+        raise HindsightError(
+            f"Record {doc.id} has no text: this Hindsight server or bank does not keep document texts "
+            "(store_document_text is off)"
+        )
     attrs = _reconstruct_attributes(
         raw_meta=_extract_doc_metadata(doc),
         tags=doc.tags,
         fallback_created_at=doc.created_at,
         fallback_updated_at=doc.updated_at,
     )
-    return _record_from_attributes(doc.id, doc.original_text or "", attrs)
+    return _record_from_attributes(doc.id, doc.original_text, attrs)
 
 
 def _extract_doc_metadata(doc: Any) -> Mapping[str, Any]:
@@ -587,19 +599,25 @@ class HindsightStorage:
         if mission:
             self._ensure_bank(self._bank_id)
 
-    def _get_client(self) -> Any:
-        """Get or create a thread-local Hindsight client bound to the current worker thread."""
-        client = getattr(self._local, "client", None)
+    def _get_client(self, timeout: float = _REQUEST_TIMEOUT_SECONDS) -> Any:
+        """Get or create the current worker thread's Hindsight client for ``timeout``.
+
+        The client takes its timeout once, for all of its calls, so a retain needs its own client.
+        """
+        clients: dict[float, Any] | None = getattr(self._local, "clients", None)
+        if clients is None:
+            clients = self._local.clients = {}
+        client = clients.get(timeout)
         if client is None:
             from hindsight_client import Hindsight
 
             client = Hindsight(
                 base_url=self._api_url,
                 api_key=self._api_key,
-                timeout=_REQUEST_TIMEOUT_SECONDS,
+                timeout=timeout,
                 user_agent=_USER_AGENT,
             )
-            self._local.client = client
+            clients[timeout] = client
         return client
 
     def _ensure_bank_in_worker(self, bank_id: str) -> None:
@@ -635,7 +653,7 @@ class HindsightStorage:
         """Retain ``records`` synchronously on the worker thread via ``retain_batch``."""
         self._ensure_bank_in_worker(self._bank_id)
         items = [_build_retain_item(record, self._tags) for record in records]
-        self._get_client().retain_batch(
+        self._get_client(_RETAIN_TIMEOUT_SECONDS).retain_batch(
             bank_id=self._bank_id,
             items=items,
             retain_async=False,
@@ -648,24 +666,24 @@ class HindsightStorage:
         if not records:
             return
         try:
-            call_sync(self._save_in_worker, records)
+            call_sync_unbounded(self._save_in_worker, records)
         except HindsightError:
             raise
         except Exception as exc:
-            logger.error("Failed to store memory records: %s", exc)
-            raise HindsightError(f"Failed to store memory records: {exc}") from exc
+            logger.error("Failed to store memory records: %s", describe_error(exc))
+            raise HindsightError(f"Failed to store memory records: {describe_error(exc)}") from exc
 
     async def asave(self, records: list[MemoryRecord]) -> None:
         """Persist ``records`` to Hindsight without blocking the caller's event loop."""
         if not records:
             return
         try:
-            await call_async(self._save_in_worker, records)
+            await call_async_unbounded(self._save_in_worker, records)
         except HindsightError:
             raise
         except Exception as exc:
-            logger.error("Failed to store memory records: %s", exc)
-            raise HindsightError(f"Failed to store memory records: {exc}") from exc
+            logger.error("Failed to store memory records: %s", describe_error(exc))
+            raise HindsightError(f"Failed to store memory records: {describe_error(exc)}") from exc
 
     def update(self, record: MemoryRecord) -> None:
         """Replace an existing record in Hindsight by re-retaining ``document_id = record.id``."""
@@ -759,8 +777,8 @@ class HindsightStorage:
         except HindsightError:
             raise
         except Exception as exc:
-            logger.error("Failed to search memories: %s", exc)
-            raise HindsightError(f"Failed to search memories: {exc}") from exc
+            logger.error("Failed to search memories: %s", describe_error(exc))
+            raise HindsightError(f"Failed to search memories: {describe_error(exc)}") from exc
 
     async def asearch(
         self,
@@ -790,8 +808,8 @@ class HindsightStorage:
         except HindsightError:
             raise
         except Exception as exc:
-            logger.error("Failed to search memories: %s", exc)
-            raise HindsightError(f"Failed to search memories: {exc}") from exc
+            logger.error("Failed to search memories: %s", describe_error(exc))
+            raise HindsightError(f"Failed to search memories: {describe_error(exc)}") from exc
 
     async def _get_record_in_worker(self, record_id: str) -> MemoryRecord | None:
         """Fetch one document by ID on the worker thread's persistent event loop."""
@@ -814,8 +832,8 @@ class HindsightStorage:
         except HindsightError:
             raise
         except Exception as exc:
-            logger.error("Failed to get record %s: %s", record_id, exc)
-            raise HindsightError(f"Failed to get record {record_id}: {exc}") from exc
+            logger.error("Failed to get record %s: %s", record_id, describe_error(exc))
+            raise HindsightError(f"Failed to get record {record_id}: {describe_error(exc)}") from exc
 
     async def _fetch_all_document_items(self, query_tags: list[str] | None) -> list[Any]:
         """Page through ``client.documents.list_documents`` until all matching rows are read."""
@@ -940,8 +958,8 @@ class HindsightStorage:
         except HindsightError:
             raise
         except Exception as exc:
-            logger.error("Failed to delete memories: %s", exc)
-            raise HindsightError(f"Failed to delete memories: {exc}") from exc
+            logger.error("Failed to delete memories: %s", describe_error(exc))
+            raise HindsightError(f"Failed to delete memories: {describe_error(exc)}") from exc
 
     async def adelete(
         self,
@@ -964,8 +982,8 @@ class HindsightStorage:
         except HindsightError:
             raise
         except Exception as exc:
-            logger.error("Failed to delete memories: %s", exc)
-            raise HindsightError(f"Failed to delete memories: {exc}") from exc
+            logger.error("Failed to delete memories: %s", describe_error(exc))
+            raise HindsightError(f"Failed to delete memories: {describe_error(exc)}") from exc
 
     async def _list_records_in_worker(
         self,
@@ -1013,8 +1031,8 @@ class HindsightStorage:
         except HindsightError:
             raise
         except Exception as exc:
-            logger.error("Failed to list records: %s", exc)
-            raise HindsightError(f"Failed to list records: {exc}") from exc
+            logger.error("Failed to list records: %s", describe_error(exc))
+            raise HindsightError(f"Failed to list records: {describe_error(exc)}") from exc
 
     async def _get_scope_info_in_worker(self, scope: str) -> ScopeInfo:
         """Aggregate record count, categories, date range, and child scopes for ``scope``."""
@@ -1060,8 +1078,8 @@ class HindsightStorage:
         except HindsightError:
             raise
         except Exception as exc:
-            logger.error("Failed to get scope info for %s: %s", scope, exc)
-            raise HindsightError(f"Failed to get scope info for {scope}: {exc}") from exc
+            logger.error("Failed to get scope info for %s: %s", scope, describe_error(exc))
+            raise HindsightError(f"Failed to get scope info for {scope}: {describe_error(exc)}") from exc
 
     async def _fetch_all_tags(self, wildcard: str) -> list[str]:
         """Page through ``client.memory.list_tags`` for ``wildcard`` and return raw tag strings."""
@@ -1112,8 +1130,8 @@ class HindsightStorage:
         except HindsightError:
             raise
         except Exception as exc:
-            logger.error("Failed to list scopes under %s: %s", parent, exc)
-            raise HindsightError(f"Failed to list scopes under {parent}: {exc}") from exc
+            logger.error("Failed to list scopes under %s: %s", parent, describe_error(exc))
+            raise HindsightError(f"Failed to list scopes under {parent}: {describe_error(exc)}") from exc
 
     async def _list_categories_in_worker(self, scope_prefix: str | None) -> dict[str, int]:
         """Count category occurrences across documents matching ``scope_prefix``."""
@@ -1131,8 +1149,8 @@ class HindsightStorage:
         except HindsightError:
             raise
         except Exception as exc:
-            logger.error("Failed to list categories: %s", exc)
-            raise HindsightError(f"Failed to list categories: {exc}") from exc
+            logger.error("Failed to list categories: %s", describe_error(exc))
+            raise HindsightError(f"Failed to list categories: {describe_error(exc)}") from exc
 
     async def _count_in_worker(self, scope_prefix: str | None) -> int:
         """Count documents matching ``scope_prefix``."""
@@ -1146,8 +1164,8 @@ class HindsightStorage:
         except HindsightError:
             raise
         except Exception as exc:
-            logger.error("Failed to count records: %s", exc)
-            raise HindsightError(f"Failed to count records: {exc}") from exc
+            logger.error("Failed to count records: %s", describe_error(exc))
+            raise HindsightError(f"Failed to count records: {describe_error(exc)}") from exc
 
     def _reset_bank_in_worker(self) -> None:
         """Delete the entire bank and recreate it if ``mission`` is configured.
@@ -1177,7 +1195,7 @@ class HindsightStorage:
             self.delete(scope_prefix=norm_scope)
             return
         try:
-            call_sync(self._reset_bank_in_worker)
+            call_sync_unbounded(self._reset_bank_in_worker)
         except Exception as exc:
-            logger.error("Failed to reset bank: %s", exc)
-            raise HindsightError(f"Failed to reset bank: {exc}") from exc
+            logger.error("Failed to reset bank: %s", describe_error(exc))
+            raise HindsightError(f"Failed to reset bank: {describe_error(exc)}") from exc

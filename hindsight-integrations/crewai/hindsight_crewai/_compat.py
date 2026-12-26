@@ -51,7 +51,13 @@ def _invoke_on_thread_loop(fn: Callable[..., Any], *args: Any, **kwargs: Any) ->
 def call_sync(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     """Run a sync or async Hindsight client callable on the persistent-loop worker pool."""
     future = _thread_pool.submit(_invoke_on_thread_loop, fn, *args, **kwargs)
-    return future.result(timeout=_CALL_TIMEOUT_SECONDS)
+    try:
+        return future.result(timeout=_CALL_TIMEOUT_SECONDS)
+    except concurrent.futures.TimeoutError:
+        # A call still queued behind long operations must not run after its caller got an error.
+        # ``call_async`` needs no such step: ``wait_for`` cancels the future it wraps.
+        future.cancel()
+        raise
 
 
 async def call_async(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -60,10 +66,10 @@ async def call_async(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     return await asyncio.wait_for(asyncio.wrap_future(future), timeout=_CALL_TIMEOUT_SECONDS)
 
 
-# Paging through a large bank, or deleting it document by document, may well take longer than
-# one call. Giving up on it would not stop the worker thread: the caller would get an error
-# while its documents kept disappearing. These two wait for the end, and ``fn`` has to bound
-# each of its HTTP requests itself.
+# Paging through a large bank, deleting it document by document, or a save whose facts an LLM
+# extracts may well take longer than one call. Giving up on it would not stop the worker thread:
+# the caller would get an error while its documents kept changing. These two wait for the end,
+# and ``fn`` has to bound each of its HTTP requests itself.
 def call_sync_unbounded(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     """Run ``fn`` like ``call_sync`` but wait until it ends."""
     return _thread_pool.submit(_invoke_on_thread_loop, fn, *args, **kwargs).result()

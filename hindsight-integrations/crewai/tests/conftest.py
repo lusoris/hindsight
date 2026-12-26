@@ -58,7 +58,7 @@ class StoredDocument:
 
     id: str
     bank_id: str
-    original_text: str
+    original_text: str | None
     created_at: str
     updated_at: str
     tags: list[str]
@@ -247,7 +247,7 @@ class FakeDocumentsApi:
                     bank_id=d.bank_id,
                     created_at=d.created_at,
                     updated_at=d.updated_at,
-                    text_length=len(d.original_text),
+                    text_length=len(d.original_text or ""),
                     memory_unit_count=sum(1 for f in bank.facts if f.document_id == d.id),
                     document_metadata=dict(d.document_metadata),
                     retain_params=dict(d.retain_params),
@@ -383,6 +383,8 @@ class FakeHindsightClient:
         """Delete ``bank_id`` synchronously, raising 404 if absent."""
         self._record_op("delete_bank", bank_id=bank_id)
         self._maybe_fail("delete_bank")
+        if self.delete_delay_seconds > 0:
+            time.sleep(self.delete_delay_seconds)
         with self._lock:
             if bank_id not in self.banks:
                 raise NotFoundException(status=404, reason="Bank not found")
@@ -548,6 +550,6 @@ class FakeHindsightClient:
 
 def attach_fake_client(storage: Any, fake: FakeHindsightClient) -> Callable[[], FakeHindsightClient]:
     """Bind ``fake`` to ``storage`` across all worker threads and return the getter."""
-    getter = lambda: fake  # noqa: E731
+    getter = lambda timeout=None: fake  # noqa: E731
     storage._get_client = getter
     return getter

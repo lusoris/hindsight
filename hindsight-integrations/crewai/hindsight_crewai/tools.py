@@ -16,7 +16,7 @@ from pydantic import Field, PrivateAttr
 
 from ._compat import call_sync
 from .config import DEFAULT_HINDSIGHT_API_URL, get_config
-from .errors import HindsightError
+from .errors import HindsightError, describe_error
 
 logger = logging.getLogger(__name__)
 
@@ -121,5 +121,5 @@ class HindsightReflectTool(BaseTool):
             return text
 
         except Exception as e:
-            logger.error(f"Reflect failed: {e}")
-            raise HindsightError(f"Reflect failed: {e}") from e
+            logger.error("Reflect failed: %s", describe_error(e))
+            raise HindsightError(f"Reflect failed: {describe_error(e)}") from e

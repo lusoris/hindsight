@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -15,11 +16,10 @@ from hindsight_crewai import (
     HindsightError,
     HindsightStorage,
     HindsightTextEncoder,
+    _compat,
     configure,
     reset_config,
 )
-
-from hindsight_crewai import _compat
 
 from .conftest import FakeHindsightClient, StoredFact, attach_fake_client
 
@@ -399,6 +399,88 @@ class TestHindsightStorage:
 
         bounded = [kwargs for op, kwargs in fake.operations if op in ("delete_document", "list_documents")]
         assert {kwargs["request_timeout"] for kwargs in bounded} == {30.0}
+
+    def test_slow_save_and_reset_outlast_the_single_call_limit(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Verify a slow save or bank reset ends normally instead of failing while the server goes on."""
+        monkeypatch.setattr(_compat, "_CALL_TIMEOUT_SECONDS", 0.1)
+        fake = FakeHindsightClient()
+        storage = self._make_storage(fake)
+        fake.worker_delay_seconds = 0.3
+        fake.delete_delay_seconds = 0.3
+
+        storage.save([MemoryRecord(id="sync", content="First", scope="/s")])
+        asyncio.run(storage.asave([MemoryRecord(id="async", content="Second", scope="/s")]))
+        assert set(fake.banks["test-bank"].documents) == {"sync", "async"}
+
+        storage.reset()
+        assert "test-bank" not in fake.banks
+
+    def test_only_retain_uses_a_client_with_the_long_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Verify saves get 300 seconds per request, everything else 30, and clients are reused."""
+        fake = FakeHindsightClient()
+        created: list[float] = []
+        retained_with: list[float] = []
+
+        class _Client:
+            def __init__(self, *, timeout: float, **_: object) -> None:
+                created.append(timeout)
+                self._timeout = timeout
+
+            def __getattr__(self, name: str) -> Any:
+                if name == "retain_batch":
+                    retained_with.append(self._timeout)
+                return getattr(fake, name)
+
+        monkeypatch.setattr("hindsight_client.Hindsight", _Client)
+        storage = HindsightStorage(bank_id="test-bank")
+        # Called directly, not through save(): clients are kept per thread, and this is one thread.
+        for _ in range(2):
+            storage._save_in_worker([MemoryRecord(id="a", content="First", scope="/s")])
+
+        assert retained_with == [300.0, 300.0]
+        assert sorted(created) == [30.0, 300.0]
+
+    def test_a_call_that_timed_out_in_the_queue_never_runs(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Verify a queued call is dropped once its caller got the timeout."""
+        monkeypatch.setattr(_compat, "_CALL_TIMEOUT_SECONDS", 0.1)
+        release = threading.Event()
+        workers = _compat._thread_pool._max_workers
+        blockers = [_compat._thread_pool.submit(release.wait, 10) for _ in range(workers)]
+        ran: list[str] = []
+        try:
+            with pytest.raises(TimeoutError):
+                _compat.call_sync(ran.append, "sync")
+            with pytest.raises(TimeoutError):
+                asyncio.run(_compat.call_async(ran.append, "async"))
+        finally:
+            release.set()
+        for blocker in blockers:
+            blocker.result(timeout=10)
+        # Every worker is free again: a call that was still queued would run before these.
+        for _ in range(workers):
+            _compat.call_sync_unbounded(lambda: None)
+        assert ran == []
+
+    def test_error_message_names_a_timeout(self) -> None:
+        """Verify an exception without text still tells the caller what went wrong."""
+        fake = FakeHindsightClient()
+        storage = self._make_storage(fake)
+        fake.set_failure("retain_batch", TimeoutError())
+        with pytest.raises(HindsightError, match="Failed to store memory records: TimeoutError$"):
+            storage.save([MemoryRecord(id="a", content="First")])
+
+    def test_records_without_stored_text_are_refused(self) -> None:
+        """Verify a server that keeps no document texts gives an error, not an empty record."""
+        fake = FakeHindsightClient()
+        storage = self._make_storage(fake)
+        storage.save([MemoryRecord(id="a", content="First", scope="/s")])
+        fake.banks["test-bank"].documents["a"].original_text = None
+
+        with pytest.raises(HindsightError, match="Record a has no text"):
+            storage.get_record("a")
+        with pytest.raises(HindsightError, match="Record a has no text"):
+            storage.list_records()
+        assert storage.count() == 1
 
     def test_privacy_round_trip_from_metadata_and_from_tags_only(self) -> None:
         """Verify private/source fields rebuild from either metadata or privacy tags."""
