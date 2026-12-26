@@ -20,7 +20,7 @@ from typing import Any
 from crewai.memory.types import MemoryRecord, ScopeInfo
 from crewai.memory.utils import normalize_scope_path
 
-from ._compat import call_async, call_async_unbounded, call_sync, call_sync_unbounded
+from ._compat import call_async, call_async_write, call_sync, call_sync_long_read, call_sync_write
 from .config import HindsightCrewAIConfig, get_config
 from .errors import HindsightError, describe_error
 from .text_encoder import decode_text
@@ -666,7 +666,7 @@ class HindsightStorage:
         if not records:
             return
         try:
-            call_sync_unbounded(self._save_in_worker, records)
+            call_sync_write(self._save_in_worker, records)
         except HindsightError:
             raise
         except Exception as exc:
@@ -678,7 +678,7 @@ class HindsightStorage:
         if not records:
             return
         try:
-            await call_async_unbounded(self._save_in_worker, records)
+            await call_async_write(self._save_in_worker, records)
         except HindsightError:
             raise
         except Exception as exc:
@@ -947,7 +947,7 @@ class HindsightStorage:
     ) -> int:
         """Delete records matching all supplied criteria and return the deleted count."""
         try:
-            return call_sync_unbounded(
+            return call_sync_write(
                 self._delete_in_worker,
                 scope_prefix,
                 categories,
@@ -971,7 +971,7 @@ class HindsightStorage:
     ) -> int:
         """Asynchronously delete records matching all supplied criteria."""
         try:
-            return await call_async_unbounded(
+            return await call_async_write(
                 self._delete_in_worker,
                 scope_prefix,
                 categories,
@@ -1027,7 +1027,7 @@ class HindsightStorage:
         if limit <= 0 or offset < 0:
             return []
         try:
-            return call_sync_unbounded(self._list_records_in_worker, scope_prefix, limit, offset)
+            return call_sync_long_read(self._list_records_in_worker, scope_prefix, limit, offset)
         except HindsightError:
             raise
         except Exception as exc:
@@ -1074,7 +1074,7 @@ class HindsightStorage:
     def get_scope_info(self, scope: str) -> ScopeInfo:
         """Return ``ScopeInfo`` summarizing records under ``scope``."""
         try:
-            return call_sync_unbounded(self._get_scope_info_in_worker, scope)
+            return call_sync_long_read(self._get_scope_info_in_worker, scope)
         except HindsightError:
             raise
         except Exception as exc:
@@ -1126,7 +1126,7 @@ class HindsightStorage:
     def list_scopes(self, parent: str = "/") -> list[str]:
         """Return sorted immediate child scope paths directly under ``parent``."""
         try:
-            return call_sync_unbounded(self._list_scopes_in_worker, parent)
+            return call_sync_long_read(self._list_scopes_in_worker, parent)
         except HindsightError:
             raise
         except Exception as exc:
@@ -1145,7 +1145,7 @@ class HindsightStorage:
     def list_categories(self, scope_prefix: str | None = None) -> dict[str, int]:
         """Return category-to-record-count mapping within ``scope_prefix``."""
         try:
-            return call_sync_unbounded(self._list_categories_in_worker, scope_prefix)
+            return call_sync_long_read(self._list_categories_in_worker, scope_prefix)
         except HindsightError:
             raise
         except Exception as exc:
@@ -1160,7 +1160,7 @@ class HindsightStorage:
     def count(self, scope_prefix: str | None = None) -> int:
         """Return total number of records in ``scope_prefix`` (and subscopes)."""
         try:
-            return call_sync_unbounded(self._count_in_worker, scope_prefix)
+            return call_sync_long_read(self._count_in_worker, scope_prefix)
         except HindsightError:
             raise
         except Exception as exc:
@@ -1195,7 +1195,7 @@ class HindsightStorage:
             self.delete(scope_prefix=norm_scope)
             return
         try:
-            call_sync_unbounded(self._reset_bank_in_worker)
+            call_sync_write(self._reset_bank_in_worker)
         except Exception as exc:
             logger.error("Failed to reset bank: %s", describe_error(exc))
             raise HindsightError(f"Failed to reset bank: {describe_error(exc)}") from exc

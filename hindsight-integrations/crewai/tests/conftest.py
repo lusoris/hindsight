@@ -10,7 +10,8 @@ import shutil
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -50,6 +51,8 @@ from hindsight_client_api.models.recall_response import RecallResponse  # noqa: 
 from hindsight_client_api.models.recall_result import RecallResult  # noqa: E402
 from hindsight_client_api.models.retain_response import RetainResponse  # noqa: E402
 from hindsight_client_api.models.tag_item import TagItem  # noqa: E402
+
+from hindsight_crewai import _compat  # noqa: E402
 
 
 @dataclass
@@ -553,3 +556,31 @@ def attach_fake_client(storage: Any, fake: FakeHindsightClient) -> Callable[[], 
     getter = lambda timeout=None: fake  # noqa: E731
     storage._get_client = getter
     return getter
+
+
+@contextmanager
+def saves_waiting_for_the_server() -> Iterator[threading.Event]:
+    """Occupy every write worker, and one more place in the queue, until the block ends.
+
+    The yielded event is set once a save gave up waiting: a caller that finds it set was held up.
+    """
+    release = threading.Event()
+    gave_up = threading.Event()
+
+    def _save() -> None:
+        # Set on the worker itself, before it takes the next call from the queue.
+        if not release.wait(3):
+            gave_up.set()
+
+    saves = [
+        threading.Thread(target=_compat.call_sync_write, args=(_save,), daemon=True)
+        for _ in range(_compat._write_thread_pool._max_workers + 1)
+    ]
+    for save in saves:
+        save.start()
+    try:
+        yield gave_up
+    finally:
+        release.set()
+        for save in saves:
+            save.join(timeout=10)

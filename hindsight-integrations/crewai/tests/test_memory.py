@@ -21,7 +21,7 @@ from hindsight_crewai import (
     reset_config,
 )
 
-from .conftest import FakeHindsightClient, StoredFact, attach_fake_client
+from .conftest import FakeHindsightClient, StoredFact, attach_fake_client, saves_waiting_for_the_server
 
 
 class TrapLLM(BaseLLM):
@@ -223,6 +223,20 @@ class TestHindsightMemory:
         ]
         assert memory.recall("quota", scope="/notes", source="bob") == []
         assert len(memory.recall("quota", scope="/notes", source="alice")) == 1
+        assert trap_llm.calls == 0
+        memory.close()
+
+    def test_deep_recall_does_not_wait_for_the_saves_of_other_memories(self) -> None:
+        """Verify CrewAI's deep recall, which lists scopes first, answers while saves wait."""
+        trap_llm = TrapLLM()
+        memory, storage, _ = self._make_memory(llm=trap_llm)
+        storage.save([MemoryRecord(id="a", content="The launch is in May", scope="/plans/launch")])
+
+        with saves_waiting_for_the_server() as gave_up:
+            matches = memory.scope("/plans").recall("The launch is in May")
+            assert not gave_up.is_set()
+
+        assert [match.record.id for match in matches] == ["a"]
         assert trap_llm.calls == 0
         memory.close()
 

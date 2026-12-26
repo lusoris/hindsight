@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -21,7 +22,7 @@ from hindsight_crewai import (
     reset_config,
 )
 
-from .conftest import FakeHindsightClient, StoredFact, attach_fake_client
+from .conftest import FakeHindsightClient, StoredFact, attach_fake_client, saves_waiting_for_the_server
 
 
 def _enc(text: str) -> list[float]:
@@ -462,22 +463,25 @@ class TestHindsightStorage:
             _compat.call_sync(lambda: None)
         assert ran == []
 
-    def test_long_saves_do_not_hold_up_a_search(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Verify a search answers while more saves wait for the server than there are workers."""
-        monkeypatch.setattr(_compat, "_CALL_TIMEOUT_SECONDS", 2)
-        release = threading.Event()
-        waiting = [
-            threading.Thread(target=_compat.call_sync_unbounded, args=(release.wait, 10), daemon=True)
-            for _ in range(_compat._unbounded_thread_pool._max_workers + 1)
-        ]
-        for thread in waiting:
-            thread.start()
-        try:
-            assert self._make_storage(FakeHindsightClient()).search(_enc("anything")) == []
-        finally:
-            release.set()
-            for thread in waiting:
-                thread.join(timeout=10)
+    @pytest.mark.parametrize(
+        "read",
+        [
+            lambda storage: storage.search(_enc("anything")),
+            lambda storage: storage.get_record("a"),
+            lambda storage: storage.list_records(),
+            lambda storage: storage.get_scope_info("/"),
+            lambda storage: storage.list_scopes("/"),
+            lambda storage: storage.list_categories(),
+            lambda storage: storage.count(),
+        ],
+        ids=["search", "get_record", "list_records", "get_scope_info", "list_scopes", "list_categories", "count"],
+    )
+    def test_waiting_saves_do_not_hold_up_a_read(self, read: Callable[[HindsightStorage], object]) -> None:
+        """Verify every read answers while more saves wait for the server than there are workers."""
+        storage = self._make_storage(FakeHindsightClient())
+        with saves_waiting_for_the_server() as gave_up:
+            read(storage)
+            assert not gave_up.is_set()
 
     def test_error_message_names_a_timeout(self) -> None:
         """Verify an exception without text still tells the caller what went wrong."""
