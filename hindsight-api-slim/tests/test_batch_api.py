@@ -1110,6 +1110,7 @@ async def test_batch_api_sanitizes_model_authored_text(mock_llm_config, hindsigh
         ('[{"what": "a", "entities": [1]}]', 0, ["chunk_0: LLM reply had no top-level 'facts' list (dict)"]),
         ('[{"what": "a", "labels": {"fact_type": "x"}}]', 1, []),
         ('[{"what": "N/A"}]', 0, ["chunk_0: LLM reply had no top-level 'facts' list (dict)"]),
+        ("[]", 0, ["chunk_0: LLM reply had no top-level 'facts' list (dict)"]),
     ],
     ids=[
         "repairable",
@@ -1119,6 +1120,7 @@ async def test_batch_api_sanitizes_model_authored_text(mock_llm_config, hindsigh
         "number-as-an-entity",
         "label-named-like-a-fact-key",
         "only-empty-texts",
+        "empty-array",
     ],
 )
 async def test_batch_api_handles_stringified_facts(

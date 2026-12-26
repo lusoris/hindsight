@@ -11,7 +11,7 @@ import json
 import logging
 import re
 from collections import Counter
-from collections.abc import Collection, Iterator, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import partial
@@ -2164,38 +2164,39 @@ def _decoding_is_lossless(text: str, decoded: Any) -> bool:
     return written == kept
 
 
-def _label_names(labels_cfg: EntityLabelsConfig | None) -> frozenset[str]:
-    """The plain form of every key that the bank's label groups allow inside the labels of a fact."""
-    names: set[str] = set()
-    pending: list[LabelGroup | MapField] = list(labels_cfg.attributes) if labels_cfg else []
-    names.update(group.key for group in pending)
-    while pending:
-        fields = pending.pop().fields
-        names.update(fields)
-        pending.extend(fields.values())
-    return frozenset(_plain_key(name) for name in names)
+def _holds_a_fact(value: Any, own_fields: Mapping[str, LabelGroup | MapField] | None = None) -> bool:
+    """Whether a decoded value is an object with a key of a fact, or contains one.
 
-
-def _holds_a_fact(value: Any, fact_keys: frozenset[str]) -> bool:
-    """Whether a decoded value is an object with one of the keys, or contains one."""
+    ``own_fields`` are the keys that belong to the value itself and so do not make it a fact. Each
+    one covers its own level only: what lies below it is checked against its own fields.
+    """
     if isinstance(value, dict):
-        return any(_plain_key(key) in fact_keys for key in value) or any(
-            _holds_a_fact(item, fact_keys) for item in value.values()
-        )
-    return isinstance(value, list) and any(_holds_a_fact(item, fact_keys) for item in value)
+        fields = own_fields or {}
+        for key, item in value.items():
+            field = fields.get(key)
+            if field is None and _plain_key(key) in _FACT_KEYS:
+                return True
+            if _holds_a_fact(item, field.fields if field else None):
+                return True
+        return False
+    return isinstance(value, list) and any(_holds_a_fact(item, own_fields) for item in value)
 
 
-def _buries_a_fact(facts: list[Any], label_names: frozenset[str]) -> bool:
+def _buries_a_fact(facts: list[Any], labels: EntityLabelsConfig | None) -> bool:
     """Whether a fact is written inside another one.
 
     The callers read only the list, so such a fact would be lost without an error. The repair
     writes some facts into the one before them, and a model can misplace a bracket in text
     that parses, so this holds for every decoded text and not only for repaired text.
 
-    A bank can name a label like a key of a fact, so inside "labels" its names do not count.
-    Inside "entities" the key "text" does not, because an entity has it too.
+    A bank can name a label like a key of a fact, so such a key counts as a label where the
+    configuration has it. Exempting the name anywhere inside "labels" let a fact pass under a
+    label that the bank does not have. An entity has the key "text" too.
     """
-    keys_in_field = {"labels": _FACT_KEYS - label_names, "entities": _FACT_KEYS - {"text"}}
+    own_fields: dict[str, Mapping[str, LabelGroup | MapField]] = {
+        "labels": {group.key: group for group in labels.attributes} if labels else {},
+        "entities": {"text": MapField()},
+    }
     for fact in facts:
         if not isinstance(fact, dict):
             return True
@@ -2203,7 +2204,7 @@ def _buries_a_fact(facts: list[Any], label_names: frozenset[str]) -> bool:
         text_keys = [key for key in fact if _plain_key(key) in _PLAIN_TEXT_KEYS]
         if len({_plain_key(key) for key in text_keys}) < len(text_keys):
             return True
-        if any(_holds_a_fact(value, keys_in_field.get(key, _FACT_KEYS)) for key, value in fact.items()):
+        if any(_holds_a_fact(value, own_fields.get(key)) for key, value in fact.items()):
             return True
     return False
 
@@ -2241,13 +2242,14 @@ def _parse_python_literal(text: str) -> Any:
         if isinstance(node, ast.Dict) and len({ast.dump(key) for key in node.keys if key}) < len(node.keys):
             return None
     # Python joins adjacent strings, so a missing comma would merge two values into one. It
-    # also skips comments, which can hide the rest of a reply.
-    if re.search(r"""["']\s*["']|#""", _PYTHON_STRING.sub('"', text)):
+    # also skips comments, which can hide the rest of a reply. A letter before a quote is a
+    # string prefix: it hid adjacent strings from this check, and JSON has none.
+    if re.search(r"""["'\w]\s*["']|#""", _PYTHON_STRING.sub('"', text)):
         return None
     return value
 
 
-def _decode_stringified_facts(raw: str, label_names: frozenset[str] = frozenset()) -> list[_DecodedFact] | None:
+def _decode_stringified_facts(raw: str, labels: EntityLabelsConfig | None) -> list[_DecodedFact] | None:
     """Decode a ``facts`` value that arrived as JSON text instead of an array.
 
     Structured output is requested as a forced tool call on some providers, so the
@@ -2270,7 +2272,7 @@ def _decode_stringified_facts(raw: str, label_names: frozenset[str] = frozenset(
     try:
         parts = _split_json_values(text)
         if len(parts) > 1:
-            return _join_fact_arrays([_decode_stringified_facts(part, label_names) for part in parts])
+            return _join_fact_arrays([_decode_stringified_facts(part, labels) for part in parts])
         try:
             decoded = json.loads(text)
             if not _decoding_is_lossless(text, decoded):
@@ -2292,11 +2294,11 @@ def _decode_stringified_facts(raw: str, label_names: frozenset[str] = frozenset(
                 # The whole reply was written into its own "facts" argument. A fact beside that
                 # list is read by nobody, and the repair can write one there.
                 entries = decoded.pop("facts")
-                if repaired or _holds_a_fact(decoded, _FACT_KEYS):
+                if repaired or _holds_a_fact(decoded):
                     return None
             elif not _FACT_TEXT_KEYS.isdisjoint(decoded):
                 entries = [decoded]
-        if not isinstance(entries, list) or _buries_a_fact(entries, label_names) or _has_unsafe_key(entries):
+        if not isinstance(entries, list) or _buries_a_fact(entries, labels) or _has_unsafe_key(entries):
             return None
         # A ValidationError is a ValueError: one entry of the wrong shape refuses the reply.
         facts = [_DecodedFact.model_validate(item) for item in sanitize_value(entries)]
@@ -2331,19 +2333,23 @@ def _coerce_fact_response(response: Any, entity_labels: dict | list | None = Non
 
     A dict without a top-level ``facts`` list is a broken envelope, not an empty
     extraction: reading it as ``[]`` would commit the document with 0 facts and
-    report success (#5582). Only an explicit ``{"facts": []}`` means "nothing here".
+    report success (#5582). Only an explicit ``{"facts": []}`` means "nothing here", with
+    a real list and not with the text ``"[]"``.
     A ``facts`` value that is JSON text is decoded first, for which ``entity_labels`` is the
     label configuration of the bank.
     """
     if isinstance(response, dict):
         facts = response.get("facts")
         if isinstance(facts, str):
-            decoded = _decode_stringified_facts(facts, _label_names(parse_entity_labels(entity_labels)))
+            decoded = _decode_stringified_facts(facts, parse_entity_labels(entity_labels))
             if decoded is None:
                 return None
-            # Facts that all name an empty text would be skipped one by one, and the chunk
-            # would replace its earlier facts with none. Verbatim replies name no text at all.
-            if any(fact.names_a_text for fact in decoded) and not any(fact.has_text for fact in decoded):
+            # A reply without facts replaces the earlier facts of a changed chunk with none. That
+            # takes a well-formed empty list: a text is what a tool parser made of a reply that it
+            # could not read, and an empty one may be all that is left. Verbatim facts name no text.
+            if not decoded or (
+                any(fact.names_a_text for fact in decoded) and not any(fact.has_text for fact in decoded)
+            ):
                 return None
             return {**response, "facts": [fact.model_dump(exclude_unset=True) for fact in decoded]}
         return response if isinstance(facts, list) else None
@@ -2375,7 +2381,7 @@ async def _extract_facts_from_chunk(
     attachment_loader: "AttachmentLoader | None" = None,
     vlm_config: "AnyLLMProvider | None" = None,
     extraction_prompt: ExtractionPrompt | None = None,
-) -> tuple[list[dict[str, str]], TokenUsage]:
+) -> tuple[list[Fact], TokenUsage]:
     """
     Extract facts from a single chunk (internal helper for parallel processing).
 
@@ -2875,7 +2881,7 @@ async def _extract_facts_with_auto_split(
     attachment_loader: "AttachmentLoader | None" = None,
     vlm_config: "AnyLLMProvider | None" = None,
     extraction_prompt: ExtractionPrompt | None = None,
-) -> tuple[list[dict[str, str]], TokenUsage]:
+) -> tuple[list[Fact], TokenUsage]:
     """
     Extract facts from a chunk with automatic splitting if output exceeds token limits.
 
@@ -2982,9 +2988,15 @@ async def _extract_facts_with_auto_split(
         sub_results = await asyncio.gather(*sub_tasks)
 
         # Combine results from both halves
-        all_facts = []
+        all_facts: list[Fact] = []
         total_usage = TokenUsage()
         for sub_facts, sub_usage in sub_results:
+            # Each half numbers its facts from zero, and storage reads the links by position in
+            # the whole chunk. Joined unchanged, the links of the second half named facts of the
+            # first one.
+            for fact in sub_facts:
+                for relation in fact.causal_relations or []:
+                    relation.target_fact_index += len(all_facts)
             all_facts.extend(sub_facts)
             total_usage = total_usage + sub_usage
 

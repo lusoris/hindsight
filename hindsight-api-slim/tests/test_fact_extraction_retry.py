@@ -419,9 +419,25 @@ _LABELS = [
     [
         ({"fact_type": "preference"}, True),
         ({"part": {"what": "wheel"}}, True),
+        ({"part": [{"what": "wheel"}, {"what": "door"}]}, True),
         ({"part": {"factual_core": "b"}}, False),
+        ({"other": [{"what": "b"}]}, False),
+        ({"part": {"other": {"what": "b"}}}, False),
+        ({"part": {"what": {"what": "b"}}}, False),
+        ({"fact_type": {"fact_type": "b"}}, False),
+        ({"what": "b"}, False),
     ],
-    ids=["label", "field-of-a-map", "not-configured"],
+    ids=[
+        "label",
+        "field-of-a-map",
+        "field-of-a-list-of-maps",
+        "not-configured",
+        "field-under-another-label",
+        "field-under-another-field",
+        "field-inside-itself",
+        "label-inside-itself",
+        "field-as-a-label",
+    ],
 )
 def test_label_names_do_not_count_as_a_buried_fact(labels: dict[str, Any], accepted: bool) -> None:
     """A bank may name its labels like the keys of a fact."""
@@ -458,18 +474,20 @@ def test_repetitive_text_is_refused_quickly(raw: str) -> None:
     """A looping model must not block the event loop: a quadratic scan took about 50 s for the first text."""
     from hindsight_api.engine.retain.fact_extraction import _coerce_fact_response
 
-    started = time.perf_counter()
+    # Processor time: on a busy machine the elapsed time of the linear scan passed the limit too.
+    started = time.process_time()
 
     assert _coerce_fact_response({"facts": raw}) is None
-    assert time.perf_counter() - started < 5
+    assert time.process_time() - started < 5
 
 
 @pytest.mark.parametrize("raw", ["[]", " [ ] ", "```json\n[]\n```", '{"facts": []}'])
-def test_stringified_empty_array_is_an_empty_extraction(raw: str) -> None:
-    """An empty array sent as text still means "nothing to extract"."""
+def test_an_empty_array_sent_as_text_is_no_extraction(raw: str) -> None:
+    """Accepted, it would replace the earlier facts of a changed chunk with none."""
     from hindsight_api.engine.retain.fact_extraction import _coerce_fact_response
 
-    assert _coerce_fact_response({"facts": raw}) == {"facts": []}
+    assert _coerce_fact_response({"facts": raw}) is None
+    assert _coerce_fact_response({"facts": []}) == {"facts": []}
 
 
 @pytest.mark.parametrize(
@@ -516,6 +534,9 @@ def test_stringified_empty_array_is_an_empty_extraction(raw: str) -> None:
         "[{'what': 'a ]",
         "[{'what': 'a'}, {'what': 'b ]'",
         "[{'what': 'a', 'entities': ['Alice' 'Bob']}]",
+        "[{'what': 'Alice likes tea' r'Bob likes coffee'}]",
+        "[{'what': 'Alice likes tea' u'Bob likes coffee'}]",
+        "[{'what': u'Alice likes tea'R\"Bob likes coffee\"}]",
         # Python that has no counterpart in JSON: a comment, a tuple and bytes.
         """[] # [{"what": "b\"""",
         '[{"what": "a"}] # [{"what": "b"',
@@ -573,6 +594,9 @@ def test_stringified_empty_array_is_an_empty_extraction(raw: str) -> None:
         "single-quotes-cut-in-a-text",
         "single-quotes-cut-after-a-text",
         "single-quotes-missing-comma",
+        "adjacent-raw-string",
+        "adjacent-unicode-string",
+        "adjacent-strings-that-both-have-a-prefix",
         "empty-array-and-comment",
         "fact-and-comment",
         "fact-inside-a-tuple",
@@ -666,6 +690,52 @@ async def test_causal_links_follow_their_fact_when_an_earlier_one_is_skipped(as_
 
     assert [fact.fact for fact in facts] == ["a", "b", "c"]
     assert [relation.target_fact_index for relation in facts[2].causal_relations or []] == [0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_text", [False, True], ids=["list", "text"])
+async def test_causal_links_stay_in_their_part_of_a_split_chunk(as_text: bool) -> None:
+    """Each part numbers its facts from zero, storage reads the positions in the whole chunk."""
+    from hindsight_api.engine.llm_wrapper import OutputTooLongError
+    from hindsight_api.engine.retain.fact_extraction import _extract_facts_with_auto_split
+
+    turns = [{"role": "user", "content": f"topic {number} " + "x" * 600} for number in range(4)]
+
+    async def reply_to_one_turn(**kwargs: Any) -> LLMCallResult:
+        """Refuse until a single turn is left, so the first split is split again."""
+        text = str(kwargs["messages"][1]["content"])
+        topics = [number for number in range(4) if f"topic {number}" in text]
+        if len(topics) > 1:
+            raise OutputTooLongError("too long")
+        reply = [
+            {"what": f"cause {topics[0]}"},
+            {"what": f"effect {topics[0]}", "causal_relations": [{"target_index": 0, "relation_type": "caused_by"}]},
+        ]
+        return LLMCallResult(content={"facts": json.dumps(reply) if as_text else reply}, usage=TokenUsage())
+
+    llm_config = _make_llm_config(mock_response={})
+    llm_config.call = AsyncMock(side_effect=reply_to_one_turn)
+    with patch(
+        "hindsight_api.engine.retain.fact_extraction._build_extraction_prompt_and_schema",
+        return_value=ExtractionPrompt(system_prompt="system prompt", response_schema=MagicMock()),
+    ):
+        facts, _usage = await _extract_facts_with_auto_split(
+            chunk=json.dumps(turns),
+            chunk_index=0,
+            total_chunks=1,
+            event_date=datetime(2023, 1, 1, tzinfo=timezone.utc),
+            context="",
+            llm_config=llm_config,
+            config=dataclasses.replace(_make_config(), retain_extract_causal_links=True),
+            agent_name="test-agent",
+        )
+
+    links = [
+        (fact.fact, facts[relation.target_fact_index].fact)
+        for fact in facts
+        for relation in fact.causal_relations or []
+    ]
+    assert links == [(f"effect {number}", f"cause {number}") for number in range(4)]
 
 
 @pytest.mark.asyncio
