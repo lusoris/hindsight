@@ -1,13 +1,13 @@
 """Hindsight-CrewAI: Persistent memory for AI agent crews.
 
-Provides a Hindsight-backed Storage implementation for CrewAI's
-ExternalMemory system, giving your crews long-term memory across runs.
+Provides a Hindsight-backed ``StorageBackend`` and ``HindsightMemory`` for
+CrewAI's unified memory system, giving crews and individual agents long-term
+memory across runs.
 
 Basic usage::
 
-    from hindsight_crewai import configure, HindsightStorage
-    from crewai.memory.external.external_memory import ExternalMemory
     from crewai import Crew
+    from hindsight_crewai import HindsightMemory, HindsightStorage, configure
 
     configure(
         hindsight_api_url="https://api.hindsight.vectorize.io",
@@ -17,16 +17,22 @@ Basic usage::
     crew = Crew(
         agents=[...],
         tasks=[...],
-        external_memory=ExternalMemory(
+        memory=HindsightMemory(
             storage=HindsightStorage(bank_id="my-crew")
         ),
     )
 
 Per-agent banks::
 
-    storage = HindsightStorage(
-        bank_id="crew-shared",
-        per_agent_banks=True,
+    from crewai import Agent
+
+    researcher = Agent(
+        role="Researcher",
+        goal="Find information",
+        backstory="...",
+        memory=HindsightMemory(
+            storage=HindsightStorage(bank_id="my-crew-researcher")
+        ),
     )
 """
 
@@ -37,17 +43,22 @@ from .config import (
     reset_config,
 )
 from .errors import HindsightError
+from .memory import HindsightMemory
 from .storage import HindsightStorage
+from .text_encoder import HindsightTextEncoder, decode_text
 from .tools import HindsightReflectTool
 
 __version__ = "0.1.0"
 
 __all__ = [
+    "HindsightCrewAIConfig",
+    "HindsightError",
+    "HindsightMemory",
+    "HindsightReflectTool",
+    "HindsightStorage",
+    "HindsightTextEncoder",
     "configure",
+    "decode_text",
     "get_config",
     "reset_config",
-    "HindsightCrewAIConfig",
-    "HindsightStorage",
-    "HindsightReflectTool",
-    "HindsightError",
 ]

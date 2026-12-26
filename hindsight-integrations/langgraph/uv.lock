@@ -538,15 +538,18 @@ source = { editable = "." }
 dependencies = [
     { name = "hindsight-client" },
     { name = "langchain-core" },
+    { name = "langsmith" },
     { name = "requests" },
 ]
 
 [package.optional-dependencies]
 all = [
     { name = "langgraph" },
+    { name = "langgraph-sdk" },
 ]
 langgraph = [
     { name = "langgraph" },
+    { name = "langgraph-sdk" },
 ]
 
 [package.dev-dependencies]
@@ -563,6 +566,9 @@ requires-dist = [
     { name = "langchain-core", specifier = ">=1.2.22" },
     { name = "langgraph", marker = "extra == 'all'", specifier = ">=0.3.0" },
     { name = "langgraph", marker = "extra == 'langgraph'", specifier = ">=0.3.0" },
+    { name = "langgraph-sdk", marker = "python_full_version >= '3.11' and extra == 'all'", specifier = ">=0.4.16" },
+    { name = "langgraph-sdk", marker = "python_full_version >= '3.11' and extra == 'langgraph'", specifier = ">=0.4.16" },
+    { name = "langsmith", marker = "python_full_version >= '3.11'", specifier = ">=0.16.11" },
     { name = "requests", specifier = ">=2.33.0" },
 ]
 provides-extras = ["langgraph", "all"]

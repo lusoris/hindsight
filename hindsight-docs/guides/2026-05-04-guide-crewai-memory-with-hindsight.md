@@ -3,14 +3,14 @@ title: "Guide: Add CrewAI Persistent Memory with Hindsight"
 authors: [benfrank241]
 date: 2026-05-04T15:00:00Z
 tags: [how-to, crewai, multi-agent, memory]
-description: "Add CrewAI persistent memory with Hindsight using ExternalMemory, HindsightStorage, and optional per agent banks so repeated crew runs build on earlier work."
+description: "Add CrewAI persistent memory with Hindsight using HindsightMemory, HindsightStorage, and optional per-agent banks so repeated crew runs build on earlier work."
 image: /img/guides/guide-crewai-memory-with-hindsight.png
 hide_table_of_contents: true
 ---
 
 ![Guide: Add CrewAI Persistent Memory with Hindsight](/img/guides/guide-crewai-memory-with-hindsight.png)
 
-If you want **CrewAI persistent memory with Hindsight**, the cleanest approach is to plug `HindsightStorage` into CrewAI's `ExternalMemory` interface and let CrewAI search memory before tasks while Hindsight stores task outputs after they complete. That gives recurring crews real continuity instead of treating every kickoff like a blank slate.
+If you want **CrewAI persistent memory with Hindsight**, the cleanest approach is to plug `HindsightStorage` into CrewAI's unified memory system via `HindsightMemory` and let CrewAI search memory before tasks while Hindsight stores memories as tasks complete. That gives recurring crews real continuity instead of treating every kickoff like a blank slate.
 
 This is especially useful for research, planning, and operational crews that repeat the same job over time. Hindsight preserves facts, entities, and relationships from earlier runs, so later runs can build on what the crew already learned.
 
@@ -28,7 +28,7 @@ If you want the underlying reference open while you work, keep [the CrewAI integ
 
 ## Why this setup works
 
-CrewAI already exposes a storage boundary through `ExternalMemory`, so the integration is simple and predictable. `search()` maps to Hindsight recall, `save()` maps to retain, and optional per agent banks let you decide how much memory should be shared across the crew.
+CrewAI exposes a pluggable `StorageBackend` boundary for unified `Memory`, so the integration is simple and predictable. `search()` maps to Hindsight recall, `save()` maps to `retain_batch`, and assigning a `HindsightMemory` per `Agent` lets you decide how much memory should be shared across the crew.
 
 ## Prerequisites
 
@@ -62,14 +62,13 @@ If you're self-hosting Hindsight locally instead, swap the API URL for `http://l
 ## Step 3: Wire memory into your runtime
 
 ```python
-from crewai.memory.external.external_memory import ExternalMemory
 from crewai import Agent, Crew, Task
-from hindsight_crewai import HindsightStorage
+from hindsight_crewai import HindsightMemory, HindsightStorage
 
 crew = Crew(
     agents=[Agent(role="Researcher", goal="Find information", backstory="...")],
     tasks=[Task(description="Research AI trends", expected_output="Report")],
-    external_memory=ExternalMemory(
+    memory=HindsightMemory(
         storage=HindsightStorage(bank_id="my-crew")
     ),
 )
@@ -81,20 +80,20 @@ If you want explicit reasoning over memory, add `HindsightReflectTool` to the ag
 
 ## Step 4: Choose the right bank strategy
 
-Start with one shared crew bank if agents collaborate on the same deliverable. Turn on `per_agent_banks=True` when each role should retain its own narrower memory, for example when a researcher and a writer should not mix every retained detail. Shared memory is better for coordination, isolated memory is better for specialization.
+Start with one shared crew bank on `Crew(memory=...)` if agents collaborate on the same deliverable. Give an individual `Agent` its own `memory=HindsightMemory(storage=HindsightStorage(bank_id=...))` when each role should retain and recall its own narrower memory, for example when a researcher and a writer should not mix every retained detail. Shared memory is better for coordination, isolated memory is better for specialization.
 
 ## Step 5: Verify that memory is working
 
 1. Run a crew once and have it produce an output that contains a memorable fact or decision.
 2. Kick off the same crew again with a related task.
 3. Check that the crew recalls the earlier output or preference without being reminded manually.
-4. If you enabled per agent banks, inspect behavior carefully because automatic task start search still queries the base bank by default.
+4. If you configured per-agent memory instances, verify each agent reads and writes its assigned bank ID.
 
 If the second run can answer with details from the first run, your setup is working. If it cannot, turn on debug logging, check the configured bank ID, and confirm that the retain call actually completed.
 
 ## Common mistakes
 
-- Expecting per agent search isolation without creating separate storage instances when CrewAI does not pass the agent into `search()`
+- Passing `HindsightStorage` to CrewAI's plain `Memory` without `embedder=HindsightTextEncoder()` instead of using `HindsightMemory`
 - Using a bank mission that is too vague to guide memory extraction well
 - Testing a second run with a different bank ID and assuming recall is broken
 
@@ -102,7 +101,7 @@ If the second run can answer with details from the first run, your setup is work
 
 ### Can each CrewAI agent have its own bank?
 
-Yes. Set `per_agent_banks=True` or provide a custom `bank_resolver` if you want finer control.
+Yes. Pass `memory=HindsightMemory(storage=HindsightStorage(bank_id="..."))` directly to each `Agent` that needs an isolated bank.
 
 ### What does CrewAI store automatically?
 

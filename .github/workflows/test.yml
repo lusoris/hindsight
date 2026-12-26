@@ -228,6 +228,7 @@ jobs:
           integrations-crewai:
             - 'hindsight-integrations/crewai/**'
             - 'hindsight-integrations/_shared/integration_testing/**'
+            - 'hindsight-integrations/_shared/check-published-requirements*.sh'
           integrations-litellm:
             - 'hindsight-integrations/litellm/**'
           integrations-pydantic-ai:
@@ -245,6 +246,7 @@ jobs:
             - 'hindsight-integrations/_shared/integration_testing/**'
           integrations-langgraph:
             - 'hindsight-integrations/langgraph/**'
+            - 'hindsight-integrations/_shared/check-published-requirements*.sh'
           integrations-llamaindex:
             - 'hindsight-integrations/llamaindex/**'
           integrations-haystack:
@@ -4142,6 +4144,13 @@ jobs:
       working-directory: ./hindsight-integrations/crewai
       run: uv build
 
+    - name: Check published requirements
+      working-directory: ./hindsight-integrations/crewai
+      # crewai requires Python < 3.14; uv ignores that upper bound, so 3.14 would pass for an install pip refuses.
+      run: |
+        ../_shared/check-published-requirements-selftest.sh
+        ../_shared/check-published-requirements.sh dist/*.whl --forbid orjson --python 3.10 --python 3.11 --python 3.12 --python 3.13
+
     - name: Install dependencies
       working-directory: ./hindsight-integrations/crewai
       run: uv sync --frozen
@@ -4364,6 +4373,13 @@ jobs:
     - name: Build langgraph integration
       working-directory: ./hindsight-integrations/langgraph
       run: uv build
+
+    - name: Check published requirements
+      working-directory: ./hindsight-integrations/langgraph
+      # First releases of langsmith and langgraph-sdk without orjson require Python >= 3.11.
+      run: |
+        ../_shared/check-published-requirements-selftest.sh
+        ../_shared/check-published-requirements.sh dist/*.whl --forbid orjson --python 3.11 --python 3.12 --python 3.13 --python 3.14
 
     - name: Install dependencies
       working-directory: ./hindsight-integrations/langgraph

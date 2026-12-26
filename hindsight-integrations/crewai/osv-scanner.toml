@@ -7,30 +7,6 @@
 # an entry past ignoreUntil excuses nothing.
 
 [[IgnoredVulns]]
-# chromadb: arbitrary tenant collection access in multi-tenant mode; hindsight-integrations/crewai/uv.lock.
-id = "GHSA-2wm9-hf6c-p5cr"
-ignoreUntil = 2027-03-02
-reason = "category D, entered 2026-11-02: no patched chromadb release exists on PyPI (latest 1.5.9 is affected, last_affected 1.5.9); crewai 1.6.1 also caps chromadb to ~=1.1.0; pulled as crewai default storage dependency; hindsight-crewai code does not import or call chromadb (custom storage routes memories to Hindsight API). Evidence: hindsight-integrations/crewai/uv.lock crewai 1.6.1 -> chromadb 1.1.1; hindsight-integrations/crewai/hindsight_crewai/storage.py save and search call Hindsight retain and recall; hindsight-integrations/crewai/hindsight_crewai checked with grep -rn chromadb on 2026-12-20: no match. Trigger: a patched chromadb release, or crewai dropping or upgrading chromadb."
-
-[[IgnoredVulns]]
-# chromadb: code injection vulnerability; hindsight-integrations/crewai/uv.lock.
-id = "GHSA-36p7-vc44-83pf"
-ignoreUntil = 2027-03-02
-reason = "category D, entered 2026-11-02: no patched chromadb release exists on PyPI (latest 1.5.9 is affected, last_affected 1.5.9); crewai 1.6.1 also caps chromadb to ~=1.1.0; pulled as crewai default storage dependency; hindsight-crewai code does not import or call chromadb (custom storage routes memories to Hindsight API). Evidence: hindsight-integrations/crewai/uv.lock crewai 1.6.1 -> chromadb 1.1.1; hindsight-integrations/crewai/hindsight_crewai/storage.py save and search call Hindsight retain and recall; hindsight-integrations/crewai/hindsight_crewai checked with grep -rn chromadb on 2026-12-20: no match. Trigger: a patched chromadb release, or crewai dropping or upgrading chromadb."
-
-[[IgnoredVulns]]
-# chromadb: pre-authentication code injection; hindsight-integrations/crewai/uv.lock.
-id = "GHSA-f4j7-r4q5-qw2c"
-ignoreUntil = 2027-03-02
-reason = "category D, entered 2026-11-02: no patched chromadb release exists on PyPI (latest 1.5.9 is affected, last_affected 1.5.9); crewai 1.6.1 also caps chromadb to ~=1.1.0; pulled as crewai default storage dependency; hindsight-crewai code does not import or call chromadb (custom storage routes memories to Hindsight API). Evidence: hindsight-integrations/crewai/uv.lock crewai 1.6.1 -> chromadb 1.1.1; hindsight-integrations/crewai/hindsight_crewai/storage.py save and search call Hindsight retain and recall; hindsight-integrations/crewai/hindsight_crewai checked with grep -rn chromadb on 2026-12-20: no match. Trigger: a patched chromadb release, or crewai dropping or upgrading chromadb."
-
-[[IgnoredVulns]]
-# chromadb: SimpleRBACAuthorizationProvider authorization bypass; hindsight-integrations/crewai/uv.lock.
-id = "GHSA-xph7-9rjv-w5fr"
-ignoreUntil = 2027-03-02
-reason = "category D, entered 2026-11-02: no patched chromadb release exists on PyPI (latest 1.5.9 is affected, last_affected 1.5.9); crewai 1.6.1 also caps chromadb to ~=1.1.0; pulled as crewai default storage dependency; hindsight-crewai code does not import or call chromadb (custom storage routes memories to Hindsight API). Evidence: hindsight-integrations/crewai/uv.lock crewai 1.6.1 -> chromadb 1.1.1; hindsight-integrations/crewai/hindsight_crewai/storage.py save and search call Hindsight retain and recall; hindsight-integrations/crewai/hindsight_crewai checked with grep -rn chromadb on 2026-12-20: no match. Trigger: a patched chromadb release, or crewai dropping or upgrading chromadb."
-
-[[IgnoredVulns]]
 # pillow: ImageMath integer division by -1 crashes the process; hindsight-integrations/crewai/uv.lock.
 id = "GHSA-rr9w-vmjp-9cg9"
 ignoreUntil = 2027-01-16
