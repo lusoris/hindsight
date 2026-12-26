@@ -213,6 +213,24 @@ def test_parse_llm_json_scrubs_surrogates_born_at_decode():
     assert json.dumps(parsed).encode("utf-8")
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '```json {"a": 1,\n"b": [2]}\n```',
+        '```{"a": 1,\n"b": [2]}```',
+        '```json title=reply\n{"a": 1, "b": [2]}\n```',
+        '```json\n{"a": 1, "b": [2]}\n```',
+        '```json title="[reply].json"\n{"a": 1, "b": [2]}\n```',
+        '```json title=\'{reply}.json\'\n{"a": 1, "b": [2]}\n```',
+        '```json {"a": 1, "b": [2]}```',
+    ],
+    ids=["tag-and-content", "content", "tag-and-title", "tag", "title-in-quotes", "title-in-single-quotes", "one-line"],
+)
+def test_parse_llm_json_keeps_content_on_the_opening_line_of_a_fence(raw: str) -> None:
+    """The first line of a fence was dropped whole, with any JSON written on it."""
+    assert parse_llm_json(raw) == {"a": 1, "b": [2]}
+
+
 def test_parse_llm_json_keeps_valid_surrogate_pairs():
     """Only *lone* surrogates go. A pair is how JSON spells an astral codepoint."""
     raw = '{"what": "caf\\u00e9 \\ud83c\\udf89", "n": 1, "ok": true}'

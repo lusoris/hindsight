@@ -310,6 +310,13 @@ _FACT = '{"what": "%s", "when": "N/A", "where": "N/A", "who": "N/A", "why": "N/A
         (f"[{_FACT % 'a'}]\n[]\n[{_FACT % 'b'}]", ["a", "b"]),
         (_FACT % "a", ["a"]),
         (f"```json\n[{_FACT % 'a'}][{_FACT % 'b'}]\n```", ["a", "b"]),
+        # JSON on the opening line of the fence, which used to be dropped with it.
+        ('```json [{"what": "a"},\n{"what": "b"}]\n```', ["a", "b"]),
+        ('``` [{"what": "a"}, {"what": "b"},\n{"what": "c"}]\n```', ["a", "b", "c"]),
+        ('```[{"what": "a"},\n{"what": "b"}]```', ["a", "b"]),
+        ('```{"what": "a"}\n{"what": "b"}```', ["a", "b"]),
+        ('```[{"what": "a"}]\n[{"what": "b"}]```', ["a", "b"]),
+        ("```python [{'what': 'a'},\n{'what': 'b'}]\n```", ["a", "b"]),
         ('[{"what": "a ] } [ \\" {"}, {"what": "b"},]', ['a ] } [ " {', "b"]),
         (json.dumps({"facts": [{"what": "a"}, {"what": "b"}]}), ["a", "b"]),
         ("[{'what': 'a ]'}, {'what': 'b'}]", ["a ]", "b"]),
@@ -328,6 +335,12 @@ _FACT = '{"what": "%s", "when": "N/A", "where": "N/A", "who": "N/A", "why": "N/A
         "arrays-on-lines",
         "lone-object",
         "fenced-arrays",
+        "fence-with-tag-and-json-on-one-line",
+        "fence-with-two-facts-on-its-line",
+        "fence-without-a-tag",
+        "fence-with-lone-objects",
+        "fence-with-arrays-on-lines",
+        "fence-with-single-quotes",
         "brackets-in-strings",
         "whole-reply-in-facts",
         "bracket-in-single-quotes",
@@ -428,10 +441,18 @@ def test_label_names_do_not_count_as_a_buried_fact(labels: dict[str, Any], accep
         "{" * 100_000 + "]" * 100_000,
         '["' + '\\"' * 100_000,
         "['" + "\\'" * 100_000,
+        "[{'what': 'a'}] #" + "\\'" * 100_000,
         "[]" * 100_000,
         "[,]" * 60_000,
     ],
-    ids=["brackets", "unterminated-string", "unterminated-single-quotes", "empty-arrays", "malformed-arrays"],
+    ids=[
+        "brackets",
+        "unterminated-string",
+        "unterminated-single-quotes",
+        "quotes-in-a-comment",
+        "empty-arrays",
+        "malformed-arrays",
+    ],
 )
 def test_repetitive_text_is_refused_quickly(raw: str) -> None:
     """A looping model must not block the event loop: a quadratic scan took about 50 s for the first text."""
@@ -503,6 +524,10 @@ def test_stringified_empty_array_is_an_empty_extraction(raw: str) -> None:
         "[{'what': 'a', 'entities': {'x'}}]",
         # A fact inside another one that only the older key gives away.
         '[{"text": "a", "details": {"text": "b"}}]',
+        # A damaged key hides fact "c" in the links of "b", or a second text beside "a".
+        '[{"what": "a"}, {"what": "b", "causal_relations": [{"target_index": 0, "relation_type": "caused_by"}" what": "c"}]',
+        '[{"what": "a", " what": "b"}]',
+        '[{"what": "a", "details": {"}, {What": "b"}}]',
         # Python would alter these texts.
         "[{'what': 'a \\ud83d\\ude00'}]",
         "[{'what': 'a\\/b'}]",
@@ -554,6 +579,9 @@ def test_stringified_empty_array_is_an_empty_extraction(raw: str) -> None:
         "bytes",
         "set",
         "fact-with-the-older-key-inside-another",
+        "fact-under-a-damaged-key-in-the-links",
+        "second-text-under-a-damaged-key",
+        "fact-under-a-key-with-brackets",
         "emoji-escape-in-single-quotes",
         "json-escape-in-single-quotes",
         "line-break-in-single-quotes",

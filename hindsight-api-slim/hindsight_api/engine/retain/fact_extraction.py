@@ -2032,8 +2032,8 @@ _JSON_STRING_OR_BRACKET = re.compile(_JSON_STRING + r"|[\[\]{}]", re.DOTALL)
 _JSON_SCALAR = re.compile(_JSON_STRING + r"|[^\s\[\]{},:]+", re.DOTALL)
 _JSON_WHITESPACE = re.compile(r"\s*")
 _JSON_OPENERS = {"]": "[", "}": "{"}
-# Only for text that already parsed, so every string is terminated and the search stays linear.
-_PYTHON_STRING = re.compile(r"""'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*\"""", re.DOTALL)
+# The closing quotes are optional for the same reason: a comment may hold unpaired ones.
+_PYTHON_STRING = re.compile(r"""'(?:[^'\\]|\\.)*'?|"(?:[^"\\]|\\.)*"?""", re.DOTALL)
 
 # What a Python literal may consist of to have the same meaning as JSON.
 _PYTHON_JSON_NODES = (ast.Expression, ast.List, ast.Dict, ast.Constant, ast.UnaryOp, ast.USub, ast.Load)
@@ -2044,8 +2044,16 @@ _PYTHON_EXACT_ESCAPES = frozenset("\\'\"abfnrtv01234567xNUu")
 
 # Keys that carry the text of a fact, in the current and in older schemas.
 _FACT_TEXT_KEYS = frozenset({"what", "factual_core", "text"})
-# Any of these keys makes an object a fact.
-_FACT_KEYS = _FACT_TEXT_KEYS | {"fact_type"}
+
+
+def _plain_key(key: str) -> str:
+    """A key without punctuation and case: a misplaced quote can leave a space or a brace in it."""
+    return re.sub(r"[\W_]+", "", key).lower()
+
+
+_PLAIN_TEXT_KEYS = frozenset(_plain_key(key) for key in _FACT_TEXT_KEYS)
+# Any of these keys makes an object a fact, compared in their plain form.
+_FACT_KEYS = _PLAIN_TEXT_KEYS | {_plain_key("fact_type")}
 
 
 class _DecodedFact(BaseModel):
@@ -2157,7 +2165,7 @@ def _decoding_is_lossless(text: str, decoded: Any) -> bool:
 
 
 def _label_names(labels_cfg: EntityLabelsConfig | None) -> frozenset[str]:
-    """Every key that the bank's label groups allow inside the labels of a fact."""
+    """The plain form of every key that the bank's label groups allow inside the labels of a fact."""
     names: set[str] = set()
     pending: list[LabelGroup | MapField] = list(labels_cfg.attributes) if labels_cfg else []
     names.update(group.key for group in pending)
@@ -2165,13 +2173,15 @@ def _label_names(labels_cfg: EntityLabelsConfig | None) -> frozenset[str]:
         fields = pending.pop().fields
         names.update(fields)
         pending.extend(fields.values())
-    return frozenset(names)
+    return frozenset(_plain_key(name) for name in names)
 
 
 def _holds_a_fact(value: Any, fact_keys: frozenset[str]) -> bool:
     """Whether a decoded value is an object with one of the keys, or contains one."""
     if isinstance(value, dict):
-        return not fact_keys.isdisjoint(value) or any(_holds_a_fact(item, fact_keys) for item in value.values())
+        return any(_plain_key(key) in fact_keys for key in value) or any(
+            _holds_a_fact(item, fact_keys) for item in value.values()
+        )
     return isinstance(value, list) and any(_holds_a_fact(item, fact_keys) for item in value)
 
 
@@ -2188,6 +2198,10 @@ def _buries_a_fact(facts: list[Any], label_names: frozenset[str]) -> bool:
     keys_in_field = {"labels": _FACT_KEYS - label_names, "entities": _FACT_KEYS - {"text"}}
     for fact in facts:
         if not isinstance(fact, dict):
+            return True
+        # Two spellings of one text key: the callers read only the exact one.
+        text_keys = [key for key in fact if _plain_key(key) in _PLAIN_TEXT_KEYS]
+        if len({_plain_key(key) for key in text_keys}) < len(text_keys):
             return True
         if any(_holds_a_fact(value, keys_in_field.get(key, _FACT_KEYS)) for key, value in fact.items()):
             return True
@@ -2208,6 +2222,9 @@ def _parse_python_literal(text: str) -> Any:
     single-quoted text would count as structure. This parser is exact and refuses cut-off text.
     What Python reads differently from JSON, or what JSON has no counterpart for, is refused.
     """
+    # Before parsing, because Python warns about each escape that it does not know.
+    if not _PYTHON_EXACT_ESCAPES.issuperset(_PYTHON_ESCAPE.findall(text)):
+        return None
     try:
         tree = ast.parse(text, mode="eval")
         value = ast.literal_eval(tree)
@@ -2223,8 +2240,6 @@ def _parse_python_literal(text: str) -> Any:
         # A repeated key keeps only its last value, see _decoding_is_lossless.
         if isinstance(node, ast.Dict) and len({ast.dump(key) for key in node.keys if key}) < len(node.keys):
             return None
-    if not _PYTHON_EXACT_ESCAPES.issuperset(_PYTHON_ESCAPE.findall(text)):
-        return None
     # Python joins adjacent strings, so a missing comma would merge two values into one. It
     # also skips comments, which can hide the rest of a reply.
     if re.search(r"""["']\s*["']|#""", _PYTHON_STRING.sub('"', text)):

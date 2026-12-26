@@ -382,11 +382,17 @@ def escape_control_chars_in_json(text: str) -> str:
     return "".join(out)
 
 
+# The opening line of a code fence, up to where the content starts. A line with a bracket or a
+# quote holds content, unless the quotes belong to an attribute such as title="reply.json".
+# Dropping the line whole, as was done before, lost every fact written on it.
+_FENCE_OPENING = re.compile(r"""```(?:(?:[^\n\[\]{}"']|="[^"\n]*"|='[^'\n]*')*\n|[ \t]*[\w+-]*)""")
+
+
 def strip_json_fence(raw: str) -> str:
     """Strip surrounding whitespace and a Markdown code fence (```json ... ```) from LLM output."""
     text = raw.strip()
-    if text.startswith("```"):
-        text = text.split("\n", 1)[1] if "\n" in text else text[3:]
+    if opening := _FENCE_OPENING.match(text):
+        text = text[opening.end() :]
         if text.endswith("```"):
             text = text[:-3]
         text = text.strip()
