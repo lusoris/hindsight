@@ -39,10 +39,10 @@ _PAGE_SIZE = 100
 # client's own timeout and would otherwise wait five minutes.
 _REQUEST_TIMEOUT_SECONDS = 30.0
 
-# Bound on one retain request, the client's own default. The server extracts the facts of all
-# records of a save with an LLM before it answers. With the 30 seconds above, a large save failed
-# for the caller while the server went on storing it.
-_RETAIN_TIMEOUT_SECONDS = 300.0
+# Bound on one retain or bank delete, the client's own default. The server extracts the facts of
+# all records of a save with an LLM before it answers, and deletes a bank with everything in it.
+# With the 30 seconds above, both failed for the caller while the server went on.
+_LONG_REQUEST_TIMEOUT_SECONDS = 300.0
 
 # Fact types that carry the document they were extracted from.
 _RECORD_FACT_TYPES = ("world", "experience")
@@ -602,7 +602,7 @@ class HindsightStorage:
     def _get_client(self, timeout: float = _REQUEST_TIMEOUT_SECONDS) -> Any:
         """Get or create the current worker thread's Hindsight client for ``timeout``.
 
-        The client takes its timeout once, for all of its calls, so a retain needs its own client.
+        The client takes its timeout once, for all of its calls, so the long requests need their own client.
         """
         clients: dict[float, Any] | None = getattr(self._local, "clients", None)
         if clients is None:
@@ -653,7 +653,7 @@ class HindsightStorage:
         """Retain ``records`` synchronously on the worker thread via ``retain_batch``."""
         self._ensure_bank_in_worker(self._bank_id)
         items = [_build_retain_item(record, self._tags) for record in records]
-        self._get_client(_RETAIN_TIMEOUT_SECONDS).retain_batch(
+        self._get_client(_LONG_REQUEST_TIMEOUT_SECONDS).retain_batch(
             bank_id=self._bank_id,
             items=items,
             retain_async=False,
@@ -1173,7 +1173,7 @@ class HindsightStorage:
         A bank that does not exist is already empty, so HTTP 404 is not a failure.
         """
         try:
-            self._get_client().delete_bank(self._bank_id)
+            self._get_client(_LONG_REQUEST_TIMEOUT_SECONDS).delete_bank(self._bank_id)
         except Exception as exc:
             if not _is_not_found(exc):
                 raise

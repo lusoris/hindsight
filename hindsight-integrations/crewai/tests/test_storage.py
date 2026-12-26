@@ -415,11 +415,11 @@ class TestHindsightStorage:
         storage.reset()
         assert "test-bank" not in fake.banks
 
-    def test_only_retain_uses_a_client_with_the_long_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Verify saves get 300 seconds per request, everything else 30, and clients are reused."""
+    def test_only_retain_and_bank_delete_use_the_long_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Verify saves and bank deletes get 300 seconds per request, all else 30, and clients are reused."""
         fake = FakeHindsightClient()
         created: list[float] = []
-        retained_with: list[float] = []
+        long_calls: list[tuple[str, float]] = []
 
         class _Client:
             def __init__(self, *, timeout: float, **_: object) -> None:
@@ -427,8 +427,8 @@ class TestHindsightStorage:
                 self._timeout = timeout
 
             def __getattr__(self, name: str) -> Any:
-                if name == "retain_batch":
-                    retained_with.append(self._timeout)
+                if name in ("retain_batch", "delete_bank"):
+                    long_calls.append((name, self._timeout))
                 return getattr(fake, name)
 
         monkeypatch.setattr("hindsight_client.Hindsight", _Client)
@@ -436,8 +436,9 @@ class TestHindsightStorage:
         # Called directly, not through save(): clients are kept per thread, and this is one thread.
         for _ in range(2):
             storage._save_in_worker([MemoryRecord(id="a", content="First", scope="/s")])
+        storage._reset_bank_in_worker()
 
-        assert retained_with == [300.0, 300.0]
+        assert long_calls == [("retain_batch", 300.0), ("retain_batch", 300.0), ("delete_bank", 300.0)]
         assert sorted(created) == [30.0, 300.0]
 
     def test_a_call_that_timed_out_in_the_queue_never_runs(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -458,8 +459,25 @@ class TestHindsightStorage:
             blocker.result(timeout=10)
         # Every worker is free again: a call that was still queued would run before these.
         for _ in range(workers):
-            _compat.call_sync_unbounded(lambda: None)
+            _compat.call_sync(lambda: None)
         assert ran == []
+
+    def test_long_saves_do_not_hold_up_a_search(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Verify a search answers while more saves wait for the server than there are workers."""
+        monkeypatch.setattr(_compat, "_CALL_TIMEOUT_SECONDS", 2)
+        release = threading.Event()
+        waiting = [
+            threading.Thread(target=_compat.call_sync_unbounded, args=(release.wait, 10), daemon=True)
+            for _ in range(_compat._unbounded_thread_pool._max_workers + 1)
+        ]
+        for thread in waiting:
+            thread.start()
+        try:
+            assert self._make_storage(FakeHindsightClient()).search(_enc("anything")) == []
+        finally:
+            release.set()
+            for thread in waiting:
+                thread.join(timeout=10)
 
     def test_error_message_names_a_timeout(self) -> None:
         """Verify an exception without text still tells the caller what went wrong."""

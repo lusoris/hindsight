@@ -10,6 +10,7 @@ from crewai import Agent, Crew, Task
 from crewai.llms.base_llm import BaseLLM
 from crewai.memory.types import MemoryRecord
 from crewai.memory.unified_memory import Memory
+from pydantic import ValidationError
 
 from hindsight_crewai import (
     HindsightError,
@@ -91,6 +92,11 @@ class TestHindsightMemory:
         assert overridden.importance_weight == pytest.approx(0.1)
         assert overridden.consolidation_threshold == pytest.approx(0.9)
         assert overridden.consolidation_limit == 3
+
+    def test_storage_is_required(self) -> None:
+        """Verify a forgotten storage is an error, not a local database beside Hindsight."""
+        with pytest.raises(ValidationError, match="storage"):
+            HindsightMemory()
 
     def test_crew_and_agent_accept_hindsight_memory(self) -> None:
         """Verify real CrewAI Crew and Agent models accept HindsightMemory instances."""

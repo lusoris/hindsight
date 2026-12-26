@@ -23,6 +23,9 @@ from typing import Any
 _CALL_TIMEOUT_SECONDS = 60
 
 _thread_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+# Apart from the pool above: two saves that wait minutes for the server would hold both of its
+# workers, and every search behind them would run into the limit although the server is healthy.
+_unbounded_thread_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
 _thread_init_lock = threading.Lock()
 _initialized_threads: set[int] = set()
 
@@ -54,7 +57,7 @@ def call_sync(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     try:
         return future.result(timeout=_CALL_TIMEOUT_SECONDS)
     except concurrent.futures.TimeoutError:
-        # A call still queued behind long operations must not run after its caller got an error.
+        # A call still queued behind others must not run after its caller got an error.
         # ``call_async`` needs no such step: ``wait_for`` cancels the future it wraps.
         future.cancel()
         raise
@@ -72,9 +75,9 @@ async def call_async(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
 # and ``fn`` has to bound each of its HTTP requests itself.
 def call_sync_unbounded(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     """Run ``fn`` like ``call_sync`` but wait until it ends."""
-    return _thread_pool.submit(_invoke_on_thread_loop, fn, *args, **kwargs).result()
+    return _unbounded_thread_pool.submit(_invoke_on_thread_loop, fn, *args, **kwargs).result()
 
 
 async def call_async_unbounded(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     """Await ``fn`` like ``call_async`` but wait until it ends."""
-    return await asyncio.wrap_future(_thread_pool.submit(_invoke_on_thread_loop, fn, *args, **kwargs))
+    return await asyncio.wrap_future(_unbounded_thread_pool.submit(_invoke_on_thread_loop, fn, *args, **kwargs))

@@ -28,6 +28,9 @@ class HindsightMemory(Memory):
     Every field and ``recall`` argument remains overridable by callers.
     """
 
+    # Required, unlike in CrewAI: its default writes to a local LanceDB, so leaving the storage out
+    # would keep every memory away from Hindsight without a word.
+    storage: Any = Field(description="The HindsightStorage that holds the memories.")
     embedder: Any = Field(
         default_factory=HindsightTextEncoder,
         description="Lossless text encoder for HindsightStorage (overridable).",

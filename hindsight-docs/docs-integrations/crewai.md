@@ -179,7 +179,9 @@ When the agent calls this tool, it gets a synthesized, contextual answer based o
 - **Observations are not records.** Hindsight consolidates them across documents, so `search` leaves them out. `HindsightReflectTool` uses them.
 - **Only CrewAI's recall hides private records.** `Memory.recall` leaves out private records of another source. `HindsightReflectTool` answers from everything in its bank, and `list_records` returns private records too. Use separate banks where one agent must not learn what another stored.
 - **Deleting covers the whole bank.** `reset()` deletes the bank, and `delete()` without criteria deletes every document in it, including data that other applications stored there. Their documents count as scope `/`, so `forget(older_than=...)` without a scope deletes their old ones as well. Give CrewAI its own bank.
-- **A save waits for the server.** The server extracts the facts before it answers, for up to 300 seconds per save. After a timeout the server may still store the records, and remembering the same text again creates new ones.
+- **CrewAI uses an LLM of its own on save.** Before a memory reaches Hindsight, CrewAI extracts statements from a task's output and picks scope, categories and importance with the `llm` of the memory, not with the one of the agent. Set it with `HindsightMemory(storage=..., llm=...)`.
+- **A failed save does not fail the task.** A crew saves in the background, and CrewAI reports a failure only as its `MemorySaveFailedEvent`.
+- **A save waits for the server.** The server extracts the facts before it answers, for up to 300 seconds per save, and a bank delete gets the same time. After a timeout the server may still store the records, and remembering the same text again creates new ones.
 
 ## Migrating from ExternalMemory
 
