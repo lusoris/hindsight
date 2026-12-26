@@ -27,7 +27,7 @@ ARG INCLUDE_LOCAL_MODELS=true
 # =============================================================================
 # Stage: API Builder
 # =============================================================================
-FROM python:3.11-slim AS api-builder
+FROM python:3.15-slim AS api-builder
 
 ARG INCLUDE_LOCAL_MODELS
 
@@ -170,7 +170,7 @@ RUN STANDALONE_ROOT=$(dirname "$(find .next/standalone -path '*/node_modules' -p
 # =============================================================================
 # Stage: Final Image - API Only
 # =============================================================================
-FROM python:3.11-slim AS api-only
+FROM python:3.15-slim AS api-only
 
 WORKDIR /app
 
@@ -322,7 +322,7 @@ CMD ["/app/start-all.sh"]
 # =============================================================================
 # Stage: Final Image - Standalone (both API and Control Plane)
 # =============================================================================
-FROM python:3.11-slim AS standalone
+FROM python:3.15-slim AS standalone
 
 WORKDIR /app
 
