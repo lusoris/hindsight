@@ -15,6 +15,7 @@ import dataclasses
 import json
 import time
 from datetime import datetime, timezone
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -314,6 +315,9 @@ _FACT = '{"what": "%s", "when": "N/A", "where": "N/A", "who": "N/A", "why": "N/A
         ("[{'what': 'a ]'}, {'what': 'b'}]", ["a ]", "b"]),
         ("""[{'what': "Bob's } dog", 'when': None}, {'what': 'b',},]""", ["Bob's } dog", "b"]),
         ('[{"what": "N/A"}, {"what": "b"}]', ["N/A", "b"]),
+        ('[{"what": "a", "entities": [{"text": "Alice"}]}]', ["a"]),
+        ("[{'what': 'a\tb # c'}]", ["a\tb # c"]),
+        ("[{'what': 'a\\n\\u00e9\\xe9'}]", ["a\n\u00e9\u00e9"]),
     ],
     ids=[
         "valid",
@@ -329,6 +333,9 @@ _FACT = '{"what": "%s", "when": "N/A", "where": "N/A", "who": "N/A", "why": "N/A
         "bracket-in-single-quotes",
         "mixed-quotes",
         "one-empty-text",
+        "entity-with-a-text",
+        "tab-and-hash-in-single-quotes",
+        "escapes-in-single-quotes",
     ],
 )
 def test_stringified_facts_are_decoded(raw: str, expected: list[str]) -> None:
@@ -386,6 +393,33 @@ def test_text_facts_without_any_text_key_are_kept_for_verbatim_mode() -> None:
     assert _coerce_fact_response({"facts": raw}) == {
         "facts": [{"entities": ["Alice"], "occurred_start": None, "topic": "x"}]
     }
+
+
+_LABELS = [
+    {"key": "fact_type", "type": "text"},
+    {"key": "part", "type": "map", "fields": {"what": {"type": "text"}}},
+]
+
+
+@pytest.mark.parametrize(
+    ("labels", "accepted"),
+    [
+        ({"fact_type": "preference"}, True),
+        ({"part": {"what": "wheel"}}, True),
+        ({"part": {"factual_core": "b"}}, False),
+    ],
+    ids=["label", "field-of-a-map", "not-configured"],
+)
+def test_label_names_do_not_count_as_a_buried_fact(labels: dict[str, Any], accepted: bool) -> None:
+    """A bank may name its labels like the keys of a fact."""
+    from hindsight_api.engine.retain.fact_extraction import _coerce_fact_response
+
+    facts = [{"what": "a", "labels": labels}]
+
+    assert _coerce_fact_response({"facts": json.dumps(facts)}, _LABELS) == ({"facts": facts} if accepted else None)
+    assert _coerce_fact_response({"facts": json.dumps(facts)}) is None
+    outside = [{"what": "a", "details": labels}]
+    assert _coerce_fact_response({"facts": json.dumps(outside)}, _LABELS) is None
 
 
 @pytest.mark.parametrize(
@@ -453,12 +487,31 @@ def test_stringified_empty_array_is_an_empty_extraction(raw: str) -> None:
         '[{"what": "a", "why": ["b"]}]',
         '[{"what": "a", "causal_relations": 1}]',
         '[{"what": "a", "from_attachments": 1}]',
+        '[{"what": "a", "entities": 1}]',
+        '[{"what": "a", "entities": [1]}]',
         # Every text is empty: accepted, the chunk would count as one without facts.
         '[{"what": "N/A"}, {"what": ""}, {"text": null}]',
         # Single quotes: cut off, and a missing comma that Python reads as one longer string.
         "[{'what': 'a ]",
         "[{'what': 'a'}, {'what': 'b ]'",
         "[{'what': 'a', 'entities': ['Alice' 'Bob']}]",
+        # Python that has no counterpart in JSON: a comment, a tuple and bytes.
+        """[] # [{"what": "b\"""",
+        '[{"what": "a"}] # [{"what": "b"',
+        '[{"what": "a", "details": ({"what": "b"},)}]',
+        "[{'what': 'a', 'details': b'x'}]",
+        "[{'what': 'a', 'entities': {'x'}}]",
+        # A fact inside another one that only the older key gives away.
+        '[{"text": "a", "details": {"text": "b"}}]',
+        # Python would alter these texts.
+        "[{'what': 'a \\ud83d\\ude00'}]",
+        "[{'what': 'a\\/b'}]",
+        "[{'what': 'a\nb'}]",
+        # The same emoji in JSON, where the repair of the comma alters it.
+        '[{"what": "a \\ud83d\\ude00"},]',
+        # Removing the escaped NUL from the second key would overwrite fact "a", or hide fact "b".
+        '[{"what": "a", "\\u0000what": "b"}]',
+        '[{"what": "a", "details": {"\\u0000what": "b"}}]',
         # Decoder limits: RecursionError, and ValueError for an integer with too many digits.
         "[" * 100_000 + "]" * 100_000,
         f'[{{"what": {"9" * 5000}}}]',
@@ -489,10 +542,24 @@ def test_stringified_empty_array_is_an_empty_extraction(raw: str) -> None:
         "list-as-reason",
         "number-as-causal-links",
         "number-as-attachments",
+        "number-as-entities",
+        "number-as-an-entity",
         "only-empty-texts",
         "single-quotes-cut-in-a-text",
         "single-quotes-cut-after-a-text",
         "single-quotes-missing-comma",
+        "empty-array-and-comment",
+        "fact-and-comment",
+        "fact-inside-a-tuple",
+        "bytes",
+        "set",
+        "fact-with-the-older-key-inside-another",
+        "emoji-escape-in-single-quotes",
+        "json-escape-in-single-quotes",
+        "line-break-in-single-quotes",
+        "emoji-escape-and-trailing-comma",
+        "key-made-equal-by-sanitizing",
+        "fact-hidden-by-sanitizing",
         "deep-nesting",
         "huge-integer",
     ],
@@ -509,7 +576,9 @@ async def test_stringified_facts_need_no_second_call() -> None:
     """Decodable text is accepted on the first attempt instead of being re-asked."""
     from hindsight_api.engine.retain.fact_extraction import _extract_facts_from_chunk
 
-    llm_config = _make_llm_config(mock_response={"facts": f"[{_FACT % 'Alice visited Paris'},]"})
+    # The label is named like a key of a fact, which only the configuration of the bank can tell.
+    raw = '[{"what": "Alice visited Paris", "fact_type": "world", "labels": {"fact_type": "trip"}},]'
+    llm_config = _make_llm_config(mock_response={"facts": raw})
     with patch(
         "hindsight_api.engine.retain.fact_extraction._build_extraction_prompt_and_schema",
         return_value=ExtractionPrompt(system_prompt="system prompt", response_schema=MagicMock()),
@@ -521,11 +590,12 @@ async def test_stringified_facts_need_no_second_call() -> None:
             event_date=datetime(2023, 1, 1, tzinfo=timezone.utc),
             context="",
             llm_config=llm_config,
-            config=_make_config(llm_max_retries=3, retain_llm_max_retries=None),
+            config=dataclasses.replace(_make_config(), entity_labels=_LABELS),
             agent_name="test-agent",
         )
 
     assert [fact.fact for fact in facts] == ["Alice visited Paris"]
+    assert facts[0].entities == ["fact_type:trip"]
     assert llm_config.call.call_count == 1
 
 
@@ -546,6 +616,7 @@ async def test_causal_links_follow_their_fact_when_an_earlier_one_is_skipped(as_
                 {"target_index": 1, "relation_type": "caused_by"},
                 {"target_index": 3, "relation_type": "caused_by"},
                 {"target_index": "2", "relation_type": "caused_by"},
+                {"target_index": True, "relation_type": "caused_by"},
             ],
         },
     ]

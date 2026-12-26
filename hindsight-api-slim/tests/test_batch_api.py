@@ -1107,9 +1107,19 @@ async def test_batch_api_sanitizes_model_authored_text(mock_llm_config, hindsigh
             ["chunk_0: LLM reply had no top-level 'facts' list (dict)"],
         ),
         ('[{"what": 42}]', 0, ["chunk_0: LLM reply had no top-level 'facts' list (dict)"]),
+        ('[{"what": "a", "entities": [1]}]', 0, ["chunk_0: LLM reply had no top-level 'facts' list (dict)"]),
+        ('[{"what": "a", "labels": {"fact_type": "x"}}]', 1, []),
         ('[{"what": "N/A"}]', 0, ["chunk_0: LLM reply had no top-level 'facts' list (dict)"]),
     ],
-    ids=["repairable", "unrepairable", "repair-would-lose-a-fact", "number-as-text", "only-empty-texts"],
+    ids=[
+        "repairable",
+        "unrepairable",
+        "repair-would-lose-a-fact",
+        "number-as-text",
+        "number-as-an-entity",
+        "label-named-like-a-fact-key",
+        "only-empty-texts",
+    ],
 )
 async def test_batch_api_handles_stringified_facts(
     mock_llm_config: MagicMock,
@@ -1121,6 +1131,7 @@ async def test_batch_api_handles_stringified_facts(
 ) -> None:
     """A ``facts`` value sent as text is decoded; text without facts is an extraction
     error, because the batch path cannot re-ask and would otherwise report 0 facts."""
+    hindsight_config.entity_labels = [{"key": "fact_type", "type": "text"}]
     mock_llm_config._provider_impl.supports_batch_api = AsyncMock(return_value=True)
     mock_llm_config._provider_impl.submit_batch = AsyncMock(return_value={"batch_id": "batch_string_facts"})
     mock_llm_config._provider_impl.get_batch_status = AsyncMock(
@@ -1170,7 +1181,7 @@ async def test_batch_api_keeps_causal_links_on_their_fact(
 ) -> None:
     """A skipped fact must not move the links of later facts, as in the streaming path."""
     hindsight_config.retain_extract_causal_links = True
-    links = [{"target_index": index, "relation_type": "caused_by"} for index in (0, 1, 3, "2")]
+    links = [{"target_index": index, "relation_type": "caused_by"} for index in (0, 1.0, 3, "2", True)]
     reply = [{"what": "N/A"}, {"what": "a"}, {"what": "b"}, {"what": "c", "causal_relations": links}]
     mock_llm_config._provider_impl.supports_batch_api = AsyncMock(return_value=True)
     mock_llm_config._provider_impl.submit_batch = AsyncMock(return_value={"batch_id": "batch_causal"})

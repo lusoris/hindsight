@@ -14,6 +14,7 @@ from collections import Counter
 from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
@@ -46,6 +47,7 @@ if TYPE_CHECKING:
     from .attachment_store import AttachmentLoader
 from .entity_labels import (
     EntityLabelsConfig,
+    LabelGroup,
     MapField,
     build_labels_lookup,
     build_labels_model,
@@ -2033,10 +2035,17 @@ _JSON_OPENERS = {"]": "[", "}": "{"}
 # Only for text that already parsed, so every string is terminated and the search stays linear.
 _PYTHON_STRING = re.compile(r"""'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*\"""", re.DOTALL)
 
+# What a Python literal may consist of to have the same meaning as JSON.
+_PYTHON_JSON_NODES = (ast.Expression, ast.List, ast.Dict, ast.Constant, ast.UnaryOp, ast.USub, ast.Load)
+# Python keeps the backslash of an escape it does not know, such as "\/", and reads the two halves
+# of an escaped emoji as two broken characters, which are removed later. Both would alter a text.
+_PYTHON_ESCAPE = re.compile(r"\\(u[dD][89a-fA-F]|.)", re.DOTALL)
+_PYTHON_EXACT_ESCAPES = frozenset("\\'\"abfnrtv01234567xNUu")
+
 # Keys that carry the text of a fact, in the current and in older schemas.
 _FACT_TEXT_KEYS = frozenset({"what", "factual_core", "text"})
-# Keys that only a fact has. "text" is not one of them, entities have it too.
-_FACT_ONLY_KEYS = frozenset({"what", "factual_core", "fact_type"})
+# Any of these keys makes an object a fact.
+_FACT_KEYS = _FACT_TEXT_KEYS | {"fact_type"}
 
 
 class _DecodedFact(BaseModel):
@@ -2053,6 +2062,7 @@ class _DecodedFact(BaseModel):
     factual_core: str | None = None
     text: str | None = None
     why: str | None = None
+    entities: list[str | dict[str, Any]] | None = None
     causal_relations: list[Any] | None = None
     from_attachments: list[Any] | None = None
 
@@ -2124,43 +2134,71 @@ def _decoding_is_lossless(text: str, decoded: Any) -> bool:
     catch that. Valid JSON can lose a fact too: without the brackets between two facts they
     are one object, where the second "what" replaces the first.
     """
+    # Not escaped: escaped, a real emoji and the two broken characters that the repair makes
+    # of its escape would look the same.
+    dump = partial(json.dumps, ensure_ascii=False)
     written: Counter[str] = Counter()
     for match in _JSON_SCALAR.finditer(text):
         # Raises on anything that is no JSON scalar, such as a bare word or a stray quote.
-        written[json.dumps(json.loads(match.group()))] += 1
+        written[dump(json.loads(match.group()))] += 1
 
     kept: Counter[str] = Counter()
     pending: list[Any] = [decoded]
     while pending:
         value = pending.pop()
         if isinstance(value, dict):
-            kept.update(json.dumps(key) for key in value)
+            kept.update(dump(key) for key in value)
             pending.extend(value.values())
         elif isinstance(value, list):
             pending.extend(value)
         else:
-            kept[json.dumps(value)] += 1
+            kept[dump(value)] += 1
     return written == kept
 
 
-def _buries_a_fact(decoded: Any, facts: list[Any]) -> bool:
-    """Whether a decoded value holds a fact anywhere but in its list of facts.
+def _label_names(labels_cfg: EntityLabelsConfig | None) -> frozenset[str]:
+    """Every key that the bank's label groups allow inside the labels of a fact."""
+    names: set[str] = set()
+    pending: list[LabelGroup | MapField] = list(labels_cfg.attributes) if labels_cfg else []
+    names.update(group.key for group in pending)
+    while pending:
+        fields = pending.pop().fields
+        names.update(fields)
+        pending.extend(fields.values())
+    return frozenset(names)
+
+
+def _holds_a_fact(value: Any, fact_keys: frozenset[str]) -> bool:
+    """Whether a decoded value is an object with one of the keys, or contains one."""
+    if isinstance(value, dict):
+        return not fact_keys.isdisjoint(value) or any(_holds_a_fact(item, fact_keys) for item in value.values())
+    return isinstance(value, list) and any(_holds_a_fact(item, fact_keys) for item in value)
+
+
+def _buries_a_fact(facts: list[Any], label_names: frozenset[str]) -> bool:
+    """Whether a fact is written inside another one.
 
     The callers read only the list, so such a fact would be lost without an error. The repair
     writes some facts into the one before them, and a model can misplace a bracket in text
     that parses, so this holds for every decoded text and not only for repaired text.
+
+    A bank can name a label like a key of a fact, so inside "labels" its names do not count.
+    Inside "entities" the key "text" does not, because an entity has it too.
     """
-    listed = {id(fact) for fact in facts}
-    pending: list[Any] = [decoded]
-    while pending:
-        value = pending.pop()
-        if isinstance(value, dict):
-            if id(value) not in listed and not _FACT_ONLY_KEYS.isdisjoint(value):
-                return True
-            pending.extend(value.values())
-        elif isinstance(value, list):
-            pending.extend(value)
+    keys_in_field = {"labels": _FACT_KEYS - label_names, "entities": _FACT_KEYS - {"text"}}
+    for fact in facts:
+        if not isinstance(fact, dict):
+            return True
+        if any(_holds_a_fact(value, keys_in_field.get(key, _FACT_KEYS)) for key, value in fact.items()):
+            return True
     return False
+
+
+def _has_unsafe_key(value: Any) -> bool:
+    """Whether sanitizing would rename a key, which can overwrite the value of another one."""
+    if isinstance(value, dict):
+        return any(sanitize_value(key) != key or _has_unsafe_key(item) for key, item in value.items())
+    return isinstance(value, list) and any(_has_unsafe_key(item) for item in value)
 
 
 def _parse_python_literal(text: str) -> Any:
@@ -2168,6 +2206,7 @@ def _parse_python_literal(text: str) -> Any:
 
     Handled apart from the repair, whose checks only know double quotes: a bracket inside a
     single-quoted text would count as structure. This parser is exact and refuses cut-off text.
+    What Python reads differently from JSON, or what JSON has no counterpart for, is refused.
     """
     try:
         tree = ast.parse(text, mode="eval")
@@ -2175,17 +2214,25 @@ def _parse_python_literal(text: str) -> Any:
     # TypeError: "{[]}" reads as a set, which cannot hold a list.
     except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
         return None
-    # Python joins adjacent strings, so a missing comma would merge two values into one.
-    if re.search(r"""["']\s*["']""", _PYTHON_STRING.sub('"', text)):
-        return None
-    # A repeated key keeps only its last value, see _decoding_is_lossless.
     for node in ast.walk(tree):
+        # An allow-list, because the checks of the decoded value only look into lists and objects.
+        if not isinstance(node, _PYTHON_JSON_NODES):
+            return None
+        if isinstance(node, ast.Constant) and not isinstance(node.value, str | int | float | None):
+            return None
+        # A repeated key keeps only its last value, see _decoding_is_lossless.
         if isinstance(node, ast.Dict) and len({ast.dump(key) for key in node.keys if key}) < len(node.keys):
             return None
+    if not _PYTHON_EXACT_ESCAPES.issuperset(_PYTHON_ESCAPE.findall(text)):
+        return None
+    # Python joins adjacent strings, so a missing comma would merge two values into one. It
+    # also skips comments, which can hide the rest of a reply.
+    if re.search(r"""["']\s*["']|#""", _PYTHON_STRING.sub('"', text)):
+        return None
     return value
 
 
-def _decode_stringified_facts(raw: str) -> list[_DecodedFact] | None:
+def _decode_stringified_facts(raw: str, label_names: frozenset[str] = frozenset()) -> list[_DecodedFact] | None:
     """Decode a ``facts`` value that arrived as JSON text instead of an array.
 
     Structured output is requested as a forced tool call on some providers, so the
@@ -2208,13 +2255,15 @@ def _decode_stringified_facts(raw: str) -> list[_DecodedFact] | None:
     try:
         parts = _split_json_values(text)
         if len(parts) > 1:
-            return _join_fact_arrays([_decode_stringified_facts(part) for part in parts])
+            return _join_fact_arrays([_decode_stringified_facts(part, label_names) for part in parts])
         try:
             decoded = json.loads(text)
             if not _decoding_is_lossless(text, decoded):
                 return None
         except json.JSONDecodeError:
-            decoded = _parse_python_literal(text)
+            # From the unescaped text: the escaping only knows double quotes and would blank
+            # out a tab in a single-quoted text.
+            decoded = _parse_python_literal(strip_json_fence(raw))
             if decoded is None:
                 if not _holds_one_finished_json_value(text):
                     return None
@@ -2225,12 +2274,14 @@ def _decode_stringified_facts(raw: str) -> list[_DecodedFact] | None:
         entries = decoded
         if isinstance(decoded, dict):
             if isinstance(decoded.get("facts"), list):
-                # The whole reply was written into its own "facts" argument. The repair can
-                # write a fact beside that list, where nothing reads it.
-                entries = None if repaired else decoded["facts"]
+                # The whole reply was written into its own "facts" argument. A fact beside that
+                # list is read by nobody, and the repair can write one there.
+                entries = decoded.pop("facts")
+                if repaired or _holds_a_fact(decoded, _FACT_KEYS):
+                    return None
             elif not _FACT_TEXT_KEYS.isdisjoint(decoded):
                 entries = [decoded]
-        if not isinstance(entries, list) or _buries_a_fact(decoded, entries):
+        if not isinstance(entries, list) or _buries_a_fact(entries, label_names) or _has_unsafe_key(entries):
             return None
         # A ValidationError is a ValueError: one entry of the wrong shape refuses the reply.
         facts = [_DecodedFact.model_validate(item) for item in sanitize_value(entries)]
@@ -2260,18 +2311,19 @@ def _join_fact_arrays(arrays: list[list[_DecodedFact] | None]) -> list[_DecodedF
     return joined or None
 
 
-def _coerce_fact_response(response: Any) -> dict[str, Any] | None:
+def _coerce_fact_response(response: Any, entity_labels: dict | list | None = None) -> dict[str, Any] | None:
     """Accept the schema wrapper, or a recoverable top-level facts array.
 
     A dict without a top-level ``facts`` list is a broken envelope, not an empty
     extraction: reading it as ``[]`` would commit the document with 0 facts and
     report success (#5582). Only an explicit ``{"facts": []}`` means "nothing here".
-    A ``facts`` value that is JSON text is decoded first.
+    A ``facts`` value that is JSON text is decoded first, for which ``entity_labels`` is the
+    label configuration of the bank.
     """
     if isinstance(response, dict):
         facts = response.get("facts")
         if isinstance(facts, str):
-            decoded = _decode_stringified_facts(facts)
+            decoded = _decode_stringified_facts(facts, _label_names(parse_entity_labels(entity_labels)))
             if decoded is None:
                 return None
             # Facts that all name an empty text would be skipped one by one, and the chunk
@@ -2283,6 +2335,16 @@ def _coerce_fact_response(response: Any) -> dict[str, Any] | None:
     if isinstance(response, list) and all(isinstance(item, dict) for item in response):
         return {"facts": response}
     return None
+
+
+def _kept_position(kept_positions: dict[int, int], target_index: Any) -> int | None:
+    """Where the target of a causal link was kept, or None when it names no kept earlier fact.
+
+    0.0 names the first fact, as it always did. True would name the second one.
+    """
+    if isinstance(target_index, bool) or not isinstance(target_index, int | float):
+        return None
+    return kept_positions.get(target_index)
 
 
 async def _extract_facts_from_chunk(
@@ -2427,7 +2489,7 @@ async def _extract_facts_from_chunk(
             drifted_keys: set[str] = set()
 
             # Handle malformed LLM responses
-            coerced_response_json = _coerce_fact_response(extraction_response_json)
+            coerced_response_json = _coerce_fact_response(extraction_response_json, config.entity_labels)
             if coerced_response_json is None:
                 if attempt < outer_attempts - 1:
                     logger.warning(
@@ -2639,7 +2701,7 @@ async def _extract_facts_from_chunk(
                                 continue
 
                             # Only earlier facts that were kept have a position here.
-                            kept_idx = kept_positions.get(target_idx) if isinstance(target_idx, int) else None
+                            kept_idx = _kept_position(kept_positions, target_idx)
                             if kept_idx is None:
                                 logger.debug(
                                     f"Invalid target_index {target_idx} for fact {i} "
@@ -3440,7 +3502,7 @@ async def extract_facts_from_contents_batch_api(
             continue
 
         response_type_name = type(extraction_response_json).__name__
-        extraction_response_json = _coerce_fact_response(extraction_response_json)
+        extraction_response_json = _coerce_fact_response(extraction_response_json, config.entity_labels)
         if extraction_response_json is None:
             message = f"{custom_id}: LLM reply had no top-level 'facts' list ({response_type_name})"
             logger.error(message)
@@ -3614,7 +3676,7 @@ async def extract_facts_from_contents_batch_api(
 
                         if target_idx is None or relation_type is None:
                             continue
-                        kept_idx = kept_positions.get(target_idx) if isinstance(target_idx, int) else None
+                        kept_idx = _kept_position(kept_positions, target_idx)
                         if kept_idx is None:
                             continue
 
