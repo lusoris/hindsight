@@ -25,6 +25,7 @@ _CALL_TIMEOUT_SECONDS = 60
 _thread_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
 # Apart from the pool above: two saves that wait minutes for the server would hold both of its
 # workers, and every search behind them would run into the limit although the server is healthy.
+# Deletes, counts and listings share this pool, so they do queue behind such saves.
 _unbounded_thread_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
 _thread_init_lock = threading.Lock()
 _initialized_threads: set[int] = set()

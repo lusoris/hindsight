@@ -59,6 +59,11 @@ expect "names what asks for the package" 1 "# via httpx" bash "$check" "$wheel" 
 expect "forbidden names are normalized" 1 "forbidden orjson-extras" \
   bash "$check" "$wheel" --forbid OrJSON_Extras --python 3.11
 
+export STUB_HIGHEST="$dirty" STUB_LOWEST="$clean"
+expect "found at the newest versions only" 1 "forbidden orjson in demo python=3.11 resolution=highest" \
+  bash "$check" "$wheel" --forbid orjson --python 3.11
+export STUB_HIGHEST="$clean"
+
 export STUB_LOWEST=""
 expect "empty resolution is an error" 2 "resolved nothing" bash "$check" "$wheel" --forbid orjson --python 3.11
 export STUB_LOWEST="$clean" STUB_RC=1

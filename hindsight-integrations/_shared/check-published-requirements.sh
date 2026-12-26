@@ -63,8 +63,10 @@ trap 'rm -rf "$work"' EXIT
 mkdir "$work/empty"
 cd "$work/empty"
 
-# These make uv apply overrides, exclusions, constraints or a project even with --no-config.
-unset UV_BUILD_CONSTRAINT UV_CONFIG_FILE UV_CONSTRAINT UV_EXCLUDE UV_OVERRIDE UV_PROJECT UV_WORKING_DIR
+# These make uv apply overrides, exclusions, constraints, a project or other version limits even
+# with --no-config.
+unset UV_BUILD_CONSTRAINT UV_CONFIG_FILE UV_CONSTRAINT UV_EXCLUDE UV_EXCLUDE_NEWER UV_OVERRIDE UV_PRERELEASE \
+  UV_PROJECT UV_WORKING_DIR
 
 found=0
 for python in "${pythons[@]}"; do

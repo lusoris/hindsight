@@ -176,6 +176,9 @@ When the agent calls this tool, it gets a synthesized, contextual answer based o
 - **CrewAI uses an LLM of its own on save.** Before a memory reaches Hindsight, CrewAI extracts statements from a task's output and picks scope, categories and importance with the `llm` of the memory, not with the one of the agent. Set it with `HindsightMemory(storage=..., llm=...)`.
 - **A failed save does not fail the task.** A crew saves in the background, and CrewAI reports a failure only as its `MemorySaveFailedEvent`.
 - **A save waits for the server.** The server extracts the facts before it answers, for up to 300 seconds per save, and a bank delete gets the same time. After a timeout the server may still store the records, and remembering the same text again creates new ones.
+- **A recall waits for pending saves.** CrewAI finishes the background saves of a memory before it recalls from it. Searches of other memories go on, but counts, listings and deletes of this process queue behind two or more waiting saves.
+- **Scopes and slices recall deeply.** `memory.scope(...)` and `memory.slice(...)` use CrewAI's `depth="deep"`, which can call an LLM and lists scopes first. Pass `depth="shallow"` to their `recall` for a single Hindsight query.
+- **Counting and deleting read page by page.** Records saved or changed by others meanwhile can be missed or counted twice.
 
 ## Migrating from ExternalMemory
 
