@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Literal
 
-from crewai.memory.types import MemoryMatch
+from crewai.memory.types import MemoryMatch, MemoryRecord
 from crewai.memory.unified_memory import Memory
 from pydantic import Field
 
@@ -87,8 +88,13 @@ class HindsightMemory(Memory):
         source: str | None = None,
         include_private: bool = False,
     ) -> list[MemoryMatch]:
-        """Asynchronously retrieve relevant memories, defaulting ``depth`` to ``"shallow"``."""
-        return await super().arecall(
+        """Retrieve relevant memories without blocking the caller's event loop.
+
+        CrewAI's own ``arecall`` calls ``recall`` on the loop, and that waits for the pending saves
+        and for the server. CrewAI has no async recall to await, so this one runs in a thread.
+        """
+        return await asyncio.to_thread(
+            self.recall,
             query,
             scope=scope,
             categories=categories,
@@ -96,4 +102,30 @@ class HindsightMemory(Memory):
             depth=depth,
             source=source,
             include_private=include_private,
+        )
+
+    async def aremember(
+        self,
+        content: str,
+        scope: str | None = None,
+        categories: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+        importance: float | None = None,
+        source: str | None = None,
+        private: bool = False,
+    ) -> MemoryRecord | None:
+        """Store one memory without blocking the caller's event loop.
+
+        CrewAI's own ``aremember`` waits for the save on the loop, as ``arecall`` does. Its
+        ``aremember_many`` needs no such step: it hands the save to CrewAI's background thread.
+        """
+        return await asyncio.to_thread(
+            self.remember,
+            content,
+            scope=scope,
+            categories=categories,
+            metadata=metadata,
+            importance=importance,
+            source=source,
+            private=private,
         )

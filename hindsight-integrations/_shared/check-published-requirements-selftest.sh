@@ -64,6 +64,25 @@ expect "found at the newest versions only" 1 "forbidden orjson in demo python=3.
   bash "$check" "$wheel" --forbid orjson --python 3.11
 export STUB_HIGHEST="$clean"
 
+gated() { printf '%s' "${clean}orjson==3.13.0 ; $1\n    # via httpx\n"; }
+export STUB_HIGHEST="$clean"
+while IFS='|' read -r want python marker; do
+  STUB_LOWEST="$(gated "$marker")"
+  text="forbidden orjson"
+  [ "$want" = 1 ] || text=""
+  expect "Python $python with '$marker'" "$want" "$text" bash "$check" "$wheel" --forbid orjson --python "$python"
+done <<'CASES'
+0|3.11|python_full_version >= '3.14'
+0|3.9|python_version >= '3.10'
+0|3.11|sys_platform == 'linux' and python_full_version >= '3.14'
+1|3.14|python_full_version >= '3.14'
+1|3.11|python_full_version >= '3.11.4'
+1|3.11|python_full_version < '3.14'
+1|3.11|python_full_version >= '3.14' or sys_platform == 'win32'
+1|3.11|sys_platform == 'linux' or extra == 'x' and python_full_version >= '3.14'
+1|3.11|(python_full_version >= '3.14' and sys_platform == 'win32') or extra == 'x'
+CASES
+
 export STUB_LOWEST=""
 expect "empty resolution is an error" 2 "resolved nothing" bash "$check" "$wheel" --forbid orjson --python 3.11
 export STUB_LOWEST="$clean" STUB_RC=1

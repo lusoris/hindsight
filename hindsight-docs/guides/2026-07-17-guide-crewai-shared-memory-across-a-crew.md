@@ -23,7 +23,7 @@ This guide covers when a shared crew bank helps, when per-agent isolation is bet
 > 1. Default to one shared crew bank: `Crew(..., memory=HindsightMemory(storage=HindsightStorage(bank_id="my-crew")))`.
 > 2. Every agent then reads and writes the same memory — a researcher's findings are visible to the writer.
 > 3. Give individual agents their own `Agent(..., memory=HindsightMemory(storage=HindsightStorage(bank_id=...)))` when roles should specialize without mixing every retained detail.
-> 4. For a hybrid, keep the shared bank on the `Crew` for coordination and give one agent a private-bank `HindsightReflectTool` (or its own `HindsightMemory`) as scratch.
+> 4. For a hybrid, keep the shared bank on the `Crew` for coordination and give one agent its own private-bank `HindsightMemory` as scratch, plus a `HindsightReflectTool` on the shared bank so it can still read what the crew knows.
 > 5. Verify by having agent A store a fact in run one and agent B recall it in run two.
 
 ## Why crews need shared memory
@@ -97,7 +97,7 @@ Once the crew runs with memory at all, the rest of this guide is about choosing 
 
 You do not have to pick one extreme. A common pattern is a shared crew bank for coordination plus a private bank for one agent that needs a scratch space.
 
-The shared bank holds the crew's institutional memory: findings, decisions, and conventions every role should see. Then, for an agent that generates a lot of intermediate reasoning you do not want polluting the shared store — say an analyst working through drafts — give that agent a second, private `HindsightStorage` (or a private-bank reflect tool) it writes to on its own.
+The shared bank holds the crew's institutional memory: findings, decisions, and conventions every role should see. Then, for an agent that generates a lot of intermediate reasoning you do not want polluting the shared store — say an analyst working through drafts — give that agent its own `HindsightMemory` with a private bank. The agent then saves to and automatically recalls from that bank only, so also give it a `HindsightReflectTool` on the shared bank. The tool only reads: it answers from a bank and never stores anything.
 
 ```python
 # Shared crew memory: everyone coordinates through this bank
@@ -105,15 +105,17 @@ shared = HindsightStorage(bank_id="research-crew",
                           mission="Track research findings and crew decisions.")
 
 # Private scratch for the analyst, kept out of the shared bank
-analyst_scratch = HindsightReflectTool(bank_id="research-crew-analyst-scratch")
+analyst_scratch = HindsightStorage(bank_id="research-crew-analyst-scratch")
 analyst = Agent(role="Analyst", goal="...", backstory="...",
-                tools=[analyst_scratch])
+                memory=HindsightMemory(storage=analyst_scratch),
+                # Reads the shared bank when the analyst asks
+                tools=[HindsightReflectTool(bank_id="research-crew")])
 
 crew = Crew(agents=[researcher, analyst, writer], tasks=[...],
             memory=HindsightMemory(storage=shared))
 ```
 
-The crew coordinates through the shared bank via `HindsightMemory`, while the analyst reasons over its own private bank through the reflect tool. Setting a `mission` on the shared bank helps Hindsight organize what it retains around the crew's actual purpose.
+The crew coordinates through the shared bank via `HindsightMemory`, while the analyst keeps its drafts in its own bank and asks the shared one through the reflect tool. What the analyst produces reaches the other agents as task output, not through the shared bank. Setting a `mission` on the shared bank helps Hindsight organize what it retains around the crew's actual purpose.
 
 ## Verify that shared memory is working
 
@@ -132,7 +134,7 @@ If the second run cannot recall the first, turn on `verbose=True`, confirm both 
 
 ### Overriding an agent's `memory` when you still want shared crew recall
 
-Setting `Agent(..., memory=...)` overrides `Crew(..., memory=...)` for that agent's automatic recalls as well as saves. If an agent should still receive shared crew context automatically while writing scratch notes elsewhere, keep `Agent.memory` unset and attach a private-bank `HindsightReflectTool` instead.
+Setting `Agent(..., memory=...)` overrides `Crew(..., memory=...)` for that agent's automatic recalls as well as saves. An agent that needs shared crew context automatically has to keep `Agent.memory` unset, and then its results go to the shared bank too. With a memory of its own, give it a `HindsightReflectTool` on the shared bank to look things up there. A reflect tool on a private bank is no scratch space: it cannot write.
 
 ### Splitting into per-agent banks too early
 
@@ -162,7 +164,7 @@ Through the shared bank. With a single `bank_id`, every agent's `save()` writes 
 
 ### Can I mix shared and isolated memory in one crew?
 
-Yes. Use a shared bank on `Crew(memory=HindsightMemory(storage=...))` for coordination and give a specific agent a private-bank reflect tool or its own `Agent(memory=HindsightMemory(storage=...))` instance.
+Yes. Use a shared bank on `Crew(memory=HindsightMemory(storage=...))` for coordination and give a specific agent its own `Agent(memory=HindsightMemory(storage=...))` instance, with a `HindsightReflectTool` on the shared bank if it should still read there.
 
 ## Next Steps
 

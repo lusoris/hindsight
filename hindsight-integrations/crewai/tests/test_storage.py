@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import threading
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from crewai.memory.storage.backend import StorageBackend
@@ -22,7 +24,7 @@ from hindsight_crewai import (
     reset_config,
 )
 
-from .conftest import FakeHindsightClient, StoredFact, attach_fake_client, saves_waiting_for_the_server
+from .conftest import FakeHindsightClient, StoredFact, attach_fake_client, not_found, saves_waiting_for_the_server
 
 
 def _enc(text: str) -> list[float]:
@@ -48,12 +50,10 @@ class TestHindsightStorage:
         **kwargs: object,
     ) -> HindsightStorage:
         """Create a HindsightStorage wired to the given in-memory client."""
-        storage = HindsightStorage(bank_id="test-bank", **kwargs)  # type: ignore[arg-type]
+        # With a mission the constructor already calls the server, before a fake can be attached.
+        with patch.object(HindsightStorage, "_get_client", lambda self, timeout=None: fake):
+            storage = HindsightStorage(bank_id="test-bank", **kwargs)  # type: ignore[arg-type]
         attach_fake_client(storage, fake)
-        if kwargs.get("mission"):
-            # Re-run bank creation against the attached fake client.
-            storage._created_banks.clear()
-            storage._ensure_bank("test-bank")
         return storage
 
     def test_implements_crewai_storage_backend_protocol(self) -> None:
@@ -670,6 +670,11 @@ class TestHindsightStorage:
         assert storage.count() == 0
         assert "test-bank" in fake.banks
 
+    def test_a_deep_copy_is_the_same_storage(self) -> None:
+        """Verify the locks and clients of a storage do not stop CrewAI from copying a memory."""
+        storage = self._make_storage(FakeHindsightClient())
+        assert copy.deepcopy({"storage": storage})["storage"] is storage
+
     def test_uncreated_bank_reads_and_reset_semantics(self) -> None:
         """Verify mission recreation on reset and 404 tolerance on uncreated banks."""
         fake = FakeHindsightClient()
@@ -692,8 +697,31 @@ class TestHindsightStorage:
         assert plain.list_scopes() == []
         assert plain.list_categories() == {}
         assert plain.search(_enc("anything")) == []
-        plain_fake.set_failure("delete_bank", NotFoundException(status=404, reason="Not Found"))
+        plain_fake.set_failure("delete_bank", not_found("Bank 'test-bank' not found"))
         plain.reset()
+
+    @pytest.mark.parametrize(
+        "body",
+        ['{"detail": "Not Found"}', "<html>404 page not found", '["x not found"]', '{"detail": null}', "", None],
+        ids=["unknown-path", "not-json", "not-an-object", "no-detail", "empty", "no-body"],
+    )
+    def test_a_404_that_names_nothing_is_an_error(self, body: str | None) -> None:
+        """Verify a wrong base URL does not look like an empty bank or a finished reset."""
+        fake = FakeHindsightClient()
+        storage = self._make_storage(fake)
+        operations: list[tuple[str, Callable[[], Any]]] = [
+            ("list_documents", storage.count),
+            ("list_documents", storage.list_records),
+            ("list_documents", storage.delete),
+            ("list_tags", storage.list_scopes),
+            ("get_document", lambda: storage.get_record("x1")),
+            ("recall", lambda: storage.search(_enc("anything"))),
+            ("delete_bank", storage.reset),
+        ]
+        for operation, call in operations:
+            fake.set_failure(operation, NotFoundException(status=404, reason="Not Found", body=body))
+            with pytest.raises(HindsightError):
+                call()
 
     def test_failed_bank_reset_raises_and_keeps_memories(self) -> None:
         """Verify a bank delete that fails is reported, since the memories are still there."""
@@ -708,6 +736,24 @@ class TestHindsightStorage:
                 storage.reset(scope)
             assert exc_info.value.__cause__ is boom
         assert storage.count() == 1
+
+    def test_a_delete_that_fails_halfway_says_how_far_it_got(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Verify the error of a half-done delete names what is gone, since that cannot be undone."""
+        fake = FakeHindsightClient()
+        storage = self._make_storage(fake)
+        storage.save([MemoryRecord(id=f"r{i}", content=f"text {i}") for i in range(3)])
+        delete_document = fake.documents.delete_document
+
+        async def fail_after_the_first(*args: Any, **kwargs: Any) -> Any:
+            """Delete one document, then answer every further request with a server error."""
+            if len(fake.banks["test-bank"].documents) < 3:
+                raise ServiceException(status=503, reason="Service Unavailable")
+            return await delete_document(*args, **kwargs)
+
+        monkeypatch.setattr(fake.documents, "delete_document", fail_after_the_first)
+        with pytest.raises(HindsightError, match="after 1 of 3 were deleted"):
+            storage.delete()
+        assert storage.count() == 2
 
     def test_api_failures_raise_hindsight_error_with_cause(self) -> None:
         """Verify non-404 API failures raise HindsightError with __cause__ on every operation."""

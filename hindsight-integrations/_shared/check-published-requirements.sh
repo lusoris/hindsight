@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Check that a built wheel's published requirements resolve no forbidden package.
 #
-# usage: check-published-requirements.sh <wheel> --forbid <package>... --python <version>...
+# usage: check-published-requirements.sh <wheel> --forbid <package> [--forbid <package>]...
+#            --python <version> [--python <version>]...
 #
 # Resolves the wheel bare and once per declared extra, for each Python version, from an empty
 # directory without uv configuration: lockfiles, overrides and exclusions of this repository
@@ -86,8 +87,27 @@ for python in "${pythons[@]}"; do
       grep -q '^[A-Za-z0-9]' "$work/out" || fail "uv pip compile resolved nothing for $label"
       for package in "${forbidden[@]}"; do
         # The requirement line and the indented "# via" lines that name what asks for it.
-        hit="$(awk -v package="$package" '
-          /^[A-Za-z0-9]/ { split($0, parts, /[^A-Za-z0-9._-]/); show = (parts[1] == package) }
+        # A universal resolution also lists what only newer Pythons install, for example
+        # "; python_full_version >= '3.14'" for 3.11. Only such a lower bound excludes a line, and
+        # only without an "or": any other marker still counts as installed.
+        hit="$(awk -v package="$package" -v python="$python" '
+          function newer_only(line, terms, count, i, bound, wanted) {
+            if (!sub(/^[^;]* ; /, "", line) || line ~ / or /) return 0
+            split(python, wanted, ".")
+            count = split(line, terms, / and /)
+            for (i = 1; i <= count; i++) {
+              if (terms[i] !~ /^python_(full_)?version >= \047[0-9.]+\047$/) continue
+              gsub(/^[^\047]*\047|\047$/, "", terms[i])
+              split(terms[i], bound, ".")
+              if (bound[1] + 0 > wanted[1] + 0) return 1
+              if (bound[1] + 0 == wanted[1] + 0 && bound[2] + 0 > wanted[2] + 0) return 1
+            }
+            return 0
+          }
+          /^[A-Za-z0-9]/ {
+            split($0, parts, /[^A-Za-z0-9._-]/)
+            show = (parts[1] == package && !newer_only($0))
+          }
           show' "$work/out")"
         if [ -n "$hit" ]; then
           printf 'check-published-requirements: forbidden %s in %s\n%s\n' "$package" "$label" "$hit" >&2

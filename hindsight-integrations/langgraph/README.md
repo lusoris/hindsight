@@ -164,7 +164,7 @@ All factory functions accept `client`, `hindsight_api_url`, and `api_key` to ove
 
 ## Requirements
 
-- Python 3.10+
+- Python 3.10+. On 3.10, `langsmith` and `langgraph-sdk` still install `orjson`; their releases without it need Python 3.11.
 - `langchain-core >= 0.3.0`
 - `hindsight-client >= 0.4.0`
 - `langgraph >= 0.3.0` *(only for nodes pattern — install with `pip install hindsight-langgraph[langgraph]`)*

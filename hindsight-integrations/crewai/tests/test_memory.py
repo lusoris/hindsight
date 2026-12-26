@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
@@ -47,6 +50,15 @@ class TrapLLM(BaseLLM):
         raise AssertionError("Unexpected LLM call during explicit-field remember or shallow recall")
 
 
+@dataclass(frozen=True)
+class MemorySetup:
+    """A HindsightMemory with the storage and the fake client behind it."""
+
+    memory: HindsightMemory
+    storage: HindsightStorage
+    client: FakeHindsightClient
+
+
 class TestHindsightMemory:
     """Integration tests for HindsightMemory with CrewAI Memory, Agent, and Crew."""
 
@@ -59,17 +71,16 @@ class TestHindsightMemory:
         """Reset global Hindsight configuration after each test."""
         reset_config()
 
-    def _make_memory(self, **kwargs: Any) -> tuple[HindsightMemory, HindsightStorage, FakeHindsightClient]:
+    def _make_memory(self, **kwargs: Any) -> MemorySetup:
         """Create a HindsightMemory backed by FakeHindsightClient."""
         fake = FakeHindsightClient()
         storage = HindsightStorage(bank_id="crew-bank")
         attach_fake_client(storage, fake)
-        memory = HindsightMemory(storage=storage, **kwargs)
-        return memory, storage, fake
+        return MemorySetup(HindsightMemory(storage=storage, **kwargs), storage, fake)
 
     def test_defaults_and_caller_overrides(self) -> None:
         """Verify HindsightMemory defaults and explicit caller overrides."""
-        memory, _, _ = self._make_memory()
+        memory = self._make_memory().memory
         assert isinstance(memory.embedder, HindsightTextEncoder)
         assert memory.semantic_weight == 1.0
         assert memory.recency_weight == 0.0
@@ -78,14 +89,14 @@ class TestHindsightMemory:
         assert memory.consolidation_limit == 1
 
         custom_embedder = lambda texts: [[1.0] for _ in texts]  # noqa: E731
-        overridden, _, _ = self._make_memory(
+        overridden = self._make_memory(
             embedder=custom_embedder,
             semantic_weight=0.7,
             recency_weight=0.2,
             importance_weight=0.1,
             consolidation_threshold=0.9,
             consolidation_limit=3,
-        )
+        ).memory
         assert overridden.embedder is custom_embedder
         assert overridden.semantic_weight == pytest.approx(0.7)
         assert overridden.recency_weight == pytest.approx(0.2)
@@ -100,8 +111,8 @@ class TestHindsightMemory:
 
     def test_crew_and_agent_accept_hindsight_memory(self) -> None:
         """Verify real CrewAI Crew and Agent models accept HindsightMemory instances."""
-        crew_memory, _, _ = self._make_memory()
-        agent_memory, _, _ = self._make_memory()
+        crew_memory = self._make_memory().memory
+        agent_memory = self._make_memory().memory
         llm = TrapLLM()
 
         researcher = Agent(
@@ -138,7 +149,7 @@ class TestHindsightMemory:
     def test_remember_drain_writes_and_recall_through_crewai_with_zero_llm_calls(self) -> None:
         """Verify remember, remember_many, drain_writes, and recall run through CrewAI with 0 LLM calls."""
         trap_llm = TrapLLM()
-        memory, _, _ = self._make_memory(llm=trap_llm)
+        memory = self._make_memory(llm=trap_llm).memory
 
         created = memory.remember(
             "Hindsight stores facts, entities, and observations.",
@@ -178,7 +189,8 @@ class TestHindsightMemory:
     def test_crewai_privacy_filtering_works_end_to_end(self) -> None:
         """Verify CrewAI's source-based privacy filter works over HindsightStorage records."""
         trap_llm = TrapLLM()
-        memory, _, fake = self._make_memory(llm=trap_llm)
+        setup = self._make_memory(llm=trap_llm)
+        memory = setup.memory
 
         memory.remember(
             "Alice's private API quota note",
@@ -212,7 +224,7 @@ class TestHindsightMemory:
         assert admin_view == {"Alice's private API quota note", "Public team quota policy"}
 
         # A fact that carries only tags also respects CrewAI's privacy filter.
-        fake.banks["crew-bank"].facts = [
+        setup.client.banks["crew-bank"].facts = [
             StoredFact(
                 id="tag-only",
                 document_id="alice-note",
@@ -229,8 +241,9 @@ class TestHindsightMemory:
     def test_deep_recall_does_not_wait_for_the_saves_of_other_memories(self) -> None:
         """Verify CrewAI's deep recall, which lists scopes first, answers while saves wait."""
         trap_llm = TrapLLM()
-        memory, storage, _ = self._make_memory(llm=trap_llm)
-        storage.save([MemoryRecord(id="a", content="The launch is in May", scope="/plans/launch")])
+        setup = self._make_memory(llm=trap_llm)
+        memory = setup.memory
+        setup.storage.save([MemoryRecord(id="a", content="The launch is in May", scope="/plans/launch")])
 
         with saves_waiting_for_the_server() as gave_up:
             matches = memory.scope("/plans").recall("The launch is in May")
@@ -239,6 +252,45 @@ class TestHindsightMemory:
         assert [match.record.id for match in matches] == ["a"]
         assert trap_llm.calls == 0
         memory.close()
+
+    @pytest.mark.parametrize(
+        ("waiting_call", "run"),
+        [
+            ("recall", lambda memory: memory.arecall("launch")),
+            ("retain_batch", lambda memory: memory.aremember("x", scope="/s", categories=["c"], importance=0.5)),
+        ],
+        ids=["arecall", "aremember"],
+    )
+    def test_async_calls_leave_the_event_loop_free(
+        self,
+        waiting_call: str,
+        run: Callable[[HindsightMemory], Awaitable[object]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Verify other tasks of the loop go on while an async recall or save waits for the server."""
+        setup = self._make_memory(llm=TrapLLM())
+        answer = getattr(setup.client, waiting_call)
+        entered, release, gave_up = threading.Event(), threading.Event(), threading.Event()
+
+        def _wait_then_answer(**kwargs: Any) -> object:
+            entered.set()
+            if not release.wait(3):
+                gave_up.set()
+            return answer(**kwargs)
+
+        monkeypatch.setattr(setup.client, waiting_call, _wait_then_answer)
+
+        async def _run_beside_another_task() -> None:
+            waiting = asyncio.ensure_future(run(setup.memory))
+            while not entered.is_set():
+                await asyncio.sleep(0.001)
+            # Only a free loop gets here while the server still has not answered.
+            release.set()
+            await waiting
+
+        asyncio.run(asyncio.wait_for(_run_beside_another_task(), timeout=30))
+        assert not gave_up.is_set()
+        setup.memory.close()
 
     def test_plain_memory_saves_beside_unrelated_records_without_consolidating_them(self) -> None:
         """Verify CrewAI's default consolidation never takes a rank score for near-identical content."""

@@ -313,7 +313,7 @@ recall = create_recall_node(
 
 ## Requirements
 
-- Python >= 3.10
+- Python >= 3.10. On 3.10, `langsmith` and `langgraph-sdk` still install `orjson`; their releases without it need Python 3.11.
 - langchain-core >= 0.3.0
 - hindsight-client >= 0.4.0
 - langgraph >= 0.3.0 *(only for nodes and store patterns — install with `pip install hindsight-langgraph[langgraph]`)*

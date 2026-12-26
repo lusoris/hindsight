@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import json
 import os
 import re
 import shutil
@@ -12,7 +13,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
@@ -55,6 +56,42 @@ from hindsight_client_api.models.tag_item import TagItem  # noqa: E402
 from hindsight_crewai import _compat  # noqa: E402
 
 
+def not_found(detail: str) -> NotFoundException:
+    """Build the client error for a 404 whose ``detail`` is ``detail``, in the server's own format."""
+    return NotFoundException(status=404, reason="Not Found", body=json.dumps({"detail": detail}))
+
+
+@dataclass(frozen=True)
+class TagGroup:
+    """One entry of ``tag_groups``; the storage sends no nested groups."""
+
+    tags: list[str]
+    match: str
+
+
+@dataclass(frozen=True)
+class RetainItem:
+    """One item of a ``retain_batch`` call; an unknown or missing key is a ``TypeError``."""
+
+    content: str
+    document_id: str
+    timestamp: datetime
+    context: str
+    metadata: dict[str, str]
+    tags: list[str]
+    observation_scopes: str | None = None
+
+
+@dataclass(frozen=True)
+class RetainParams:
+    """The retain arguments the server keeps with a document."""
+
+    context: str
+    metadata: dict[str, str]
+    timestamp: str
+    observation_scopes: str | None
+
+
 @dataclass
 class StoredDocument:
     """In-memory representation of a retained Hindsight document."""
@@ -66,8 +103,8 @@ class StoredDocument:
     updated_at: str
     tags: list[str]
     document_metadata: dict[str, str]
-    retain_params: dict[str, Any]
-    observation_scopes: Any = None
+    retain_params: RetainParams
+    observation_scopes: str | None = None
 
 
 @dataclass
@@ -114,20 +151,6 @@ def _match_tags_leaf(item_tags: list[str], filter_tags: list[str], match_mode: s
     raise ValueError(f"Unsupported tags_match mode: {match_mode}")
 
 
-def _match_tag_group(item_tags: list[str], group: dict[str, Any]) -> bool:
-    """Recursively evaluate a Hindsight ``TagGroup`` dict against ``item_tags``."""
-    if "tags" in group:
-        mode = group.get("match", "any_strict")
-        return _match_tags_leaf(item_tags, list(group["tags"]), mode)
-    if "and" in group:
-        return all(_match_tag_group(item_tags, child) for child in group["and"])
-    if "or" in group:
-        return any(_match_tag_group(item_tags, child) for child in group["or"])
-    if "not" in group:
-        return not _match_tag_group(item_tags, group["not"])
-    raise ValueError(f"Invalid tag group node: {group}")
-
-
 def _wildcard_to_regex(pattern: str) -> re.Pattern[str]:
     """Compile Hindsight's case-insensitive ``*`` tag wildcard pattern."""
     parts = [re.escape(part) for part in pattern.split("*")]
@@ -158,7 +181,7 @@ class FakeDocumentsApi:
             with self._root._lock:
                 bank = self._root.banks.get(bank_id)
                 if bank is None or document_id not in bank.documents:
-                    raise NotFoundException(status=404, reason="Not Found")
+                    raise not_found("Document not found")
                 doc = bank.documents[document_id]
                 unit_count = sum(1 for f in bank.facts if f.document_id == document_id)
                 return DocumentResponse(
@@ -171,7 +194,7 @@ class FakeDocumentsApi:
                     memory_unit_count=unit_count,
                     tags=list(doc.tags),
                     document_metadata=dict(doc.document_metadata),
-                    retain_params=dict(doc.retain_params),
+                    retain_params=asdict(doc.retain_params),
                 )
         finally:
             with self._root._lock:
@@ -191,7 +214,7 @@ class FakeDocumentsApi:
         with self._root._lock:
             bank = self._root.banks.get(bank_id)
             if bank is None or document_id not in bank.documents:
-                raise NotFoundException(status=404, reason="Not Found")
+                raise not_found("Document not found")
             del bank.documents[document_id]
             before = len(bank.facts)
             bank.facts = [f for f in bank.facts if f.document_id != document_id]
@@ -232,7 +255,7 @@ class FakeDocumentsApi:
         with self._root._lock:
             bank = self._root.banks.get(bank_id)
             if bank is None:
-                raise NotFoundException(status=404, reason="The bank does not exist.")
+                raise not_found(f"Bank '{bank_id}' not found")
 
             docs = list(bank.documents.values())
             docs.sort(key=lambda d: d.updated_at, reverse=True)
@@ -253,7 +276,7 @@ class FakeDocumentsApi:
                     text_length=len(d.original_text or ""),
                     memory_unit_count=sum(1 for f in bank.facts if f.document_id == d.id),
                     document_metadata=dict(d.document_metadata),
-                    retain_params=dict(d.retain_params),
+                    retain_params=asdict(d.retain_params),
                     tags=list(d.tags),
                 )
                 for d in sliced
@@ -292,7 +315,7 @@ class FakeMemoryApi:
         with self._root._lock:
             bank = self._root.banks.get(bank_id)
             if bank is None:
-                raise NotFoundException(status=404, reason="The bank does not exist.")
+                raise not_found(f"Bank '{bank_id}' not found")
 
             counts: dict[str, int] = {}
             for fact in bank.facts:
@@ -390,17 +413,14 @@ class FakeHindsightClient:
             time.sleep(self.delete_delay_seconds)
         with self._lock:
             if bank_id not in self.banks:
-                raise NotFoundException(status=404, reason="Bank not found")
+                raise not_found(f"Bank '{bank_id}' not found")
             del self.banks[bank_id]
 
     def retain_batch(
         self,
         bank_id: str,
         items: list[dict[str, Any]],
-        document_id: str | None = None,
-        document_tags: list[str] | None = None,
         retain_async: bool = False,
-        operation_id: str | None = None,
     ) -> RetainResponse:
         """Store or replace documents and extracted facts synchronously."""
         if self.worker_delay_seconds > 0:
@@ -413,52 +433,41 @@ class FakeHindsightClient:
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._lock:
             bank = self.banks.setdefault(bank_id, StoredBank(bank_id=bank_id, name=bank_id))
-            for item in items:
-                raw_meta = item.get("metadata") or {}
-                for mk, mv in raw_meta.items():
+            for item in (RetainItem(**raw) for raw in items):
+                for mk, mv in item.metadata.items():
                     if not isinstance(mk, str) or not isinstance(mv, str):
                         raise TypeError(f"Hindsight metadata must be dict[str, str], got {mk!r}: {mv!r}")
 
                 self._fact_counter += 1
-                doc_id = str(item.get("document_id") or document_id or f"auto-doc-{self._fact_counter}")
-                merged_tags = list(dict.fromkeys([*(document_tags or []), *(item.get("tags") or [])]))
-                ts = item.get("timestamp")
-                if isinstance(ts, datetime):
-                    ts_iso = ts.isoformat()
-                elif isinstance(ts, str):
-                    ts_iso = ts
-                else:
-                    ts_iso = now_iso
-
-                existing = bank.documents.get(doc_id)
-                created_iso = existing.created_at if existing is not None else now_iso
-                bank.documents[doc_id] = StoredDocument(
-                    id=doc_id,
+                ts_iso = item.timestamp.isoformat()
+                existing = bank.documents.get(item.document_id)
+                bank.documents[item.document_id] = StoredDocument(
+                    id=item.document_id,
                     bank_id=bank_id,
-                    original_text=str(item["content"]),
-                    created_at=created_iso,
+                    original_text=item.content,
+                    created_at=existing.created_at if existing is not None else now_iso,
                     updated_at=now_iso,
-                    tags=merged_tags,
-                    document_metadata=dict(raw_meta),
-                    retain_params={
-                        "context": item.get("context"),
-                        "metadata": dict(raw_meta),
-                        "timestamp": ts_iso,
-                        "observation_scopes": item.get("observation_scopes"),
-                    },
-                    observation_scopes=item.get("observation_scopes"),
+                    tags=list(item.tags),
+                    document_metadata=dict(item.metadata),
+                    retain_params=RetainParams(
+                        context=item.context,
+                        metadata=dict(item.metadata),
+                        timestamp=ts_iso,
+                        observation_scopes=item.observation_scopes,
+                    ),
+                    observation_scopes=item.observation_scopes,
                 )
-                bank.facts = [f for f in bank.facts if f.document_id != doc_id]
+                bank.facts = [f for f in bank.facts if f.document_id != item.document_id]
                 bank.facts.append(
                     StoredFact(
                         id=f"fact-{self._fact_counter}",
-                        text=str(item["content"]),
+                        text=item.content,
                         fact_type="world",
-                        document_id=doc_id,
-                        context=item.get("context"),
+                        document_id=item.document_id,
+                        context=item.context,
                         mentioned_at=ts_iso,
-                        metadata=dict(raw_meta),
-                        tags=list(merged_tags),
+                        metadata=dict(item.metadata),
+                        tags=list(item.tags),
                     )
                 )
             return RetainResponse(
@@ -515,11 +524,12 @@ class FakeHindsightClient:
         with self._lock:
             bank = self.banks.get(bank_id)
             if bank is None:
-                raise NotFoundException(status=404, reason="The bank does not exist.")
+                raise not_found(f"Bank '{bank_id}' not found")
             candidates = [f for f in bank.facts if types is None or f.fact_type in types]
 
         if tag_groups is not None:
-            candidates = [f for f in candidates if all(_match_tag_group(f.tags, g) for g in tag_groups)]
+            groups = [TagGroup(**group) for group in tag_groups]
+            candidates = [f for f in candidates if all(_match_tags_leaf(f.tags, g.tags, g.match) for g in groups)]
         elif tags:
             candidates = [f for f in candidates if _match_tags_leaf(f.tags, tags, tags_match)]
 
@@ -562,23 +572,35 @@ def attach_fake_client(storage: Any, fake: FakeHindsightClient) -> Callable[[], 
 def saves_waiting_for_the_server() -> Iterator[threading.Event]:
     """Occupy every write worker, and one more place in the queue, until the block ends.
 
+    The block starts once that is so. Starting the threads alone does not mean it: a read could
+    then finish before the saves were in its way.
+
     The yielded event is set once a save gave up waiting: a caller that finds it set was held up.
     """
     release = threading.Event()
     gave_up = threading.Event()
+    entered = threading.Semaphore(0)
+    pool = _compat._write_thread_pool
 
     def _save() -> None:
+        entered.release()
         # Set on the worker itself, before it takes the next call from the queue.
         if not release.wait(3):
             gave_up.set()
 
     saves = [
         threading.Thread(target=_compat.call_sync_write, args=(_save,), daemon=True)
-        for _ in range(_compat._write_thread_pool._max_workers + 1)
+        for _ in range(pool._max_workers + 1)
     ]
     for save in saves:
         save.start()
     try:
+        for _ in range(pool._max_workers):
+            assert entered.acquire(timeout=2), "a write worker did not start its save"
+        deadline = time.monotonic() + 2
+        while pool._work_queue.empty():
+            assert time.monotonic() < deadline, "the extra save was not queued"
+            time.sleep(0.001)
         yield gave_up
     finally:
         release.set()

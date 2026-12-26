@@ -12,7 +12,7 @@ import json
 import logging
 import threading
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from importlib import metadata
 from typing import Any
@@ -101,6 +101,48 @@ class _RecordAttributes:
     last_accessed: datetime
     user_metadata: dict[str, Any]
 
+    def to_sdk_metadata(self) -> dict[str, str]:
+        """Serialize into Hindsight's document metadata, which only takes string values."""
+        meta: dict[str, str] = {
+            _META_SOURCE_MARKER: "crewai",
+            _META_SCOPE: self.scope,
+            _META_CATEGORIES: json.dumps(self.categories),
+            _META_IMPORTANCE: str(self.importance),
+            _META_PRIVATE: "true" if self.private else "false",
+            _META_CREATED_AT: _to_utc_aware(self.created_at).isoformat(),
+            _META_LAST_ACCESSED: _to_utc_aware(self.last_accessed).isoformat(),
+            _META_USER_JSON: json.dumps(self.user_metadata, default=str),
+        }
+        if self.source is not None:
+            meta[_META_RECORD_SOURCE] = self.source
+        return meta
+
+
+@dataclass(frozen=True)
+class _RetainItem:
+    """One ``Hindsight.retain_batch`` item built from a CrewAI record."""
+
+    content: str
+    document_id: str
+    attrs: _RecordAttributes
+    tags: list[str]
+
+    def to_sdk(self) -> dict[str, Any]:
+        """Serialize into the dict that ``Hindsight.retain_batch`` takes."""
+        item: dict[str, Any] = {
+            "content": self.content,
+            "document_id": self.document_id,
+            "timestamp": _to_utc_aware(self.attrs.created_at),
+            "context": f"crewai:{self.attrs.scope}",
+            "metadata": self.attrs.to_sdk_metadata(),
+            "tags": self.tags,
+        }
+        if self.attrs.private:
+            # Keep private observations scoped to the item's full tag set so private
+            # facts never consolidate into shared untagged observations.
+            item["observation_scopes"] = "combined"
+        return item
+
 
 @dataclass(frozen=True)
 class _DocumentHeader:
@@ -122,12 +164,20 @@ class _MergedFactGroup:
 
 
 @dataclass(frozen=True)
+class _TagGroup:
+    """One tag condition; its fields are named as in Hindsight's ``tag_groups``."""
+
+    tags: list[str]
+    match: str
+
+
+@dataclass(frozen=True)
 class _RecallTagFilter:
     """Exclusive ``tags`` or ``tag_groups`` arguments for ``Hindsight.recall``."""
 
     tags: list[str] | None = None
-    tags_match: str | None = None
-    tag_groups: list[dict[str, Any]] | None = None
+    tags_match: str = "any"
+    tag_groups: list[_TagGroup] | None = None
 
 
 def _utcnow_naive() -> datetime:
@@ -164,10 +214,23 @@ def _to_naive_utc(value: datetime | str | None, fallback: datetime | None = None
 
 
 def _is_not_found(exc: BaseException) -> bool:
-    """Return True when ``exc`` represents an HTTP 404 from ``hindsight_client_api``."""
-    from hindsight_client_api.exceptions import ApiException, NotFoundException
+    """Return True when the server answered that a bank or document does not exist.
 
-    return isinstance(exc, NotFoundException) or (isinstance(exc, ApiException) and exc.status == 404)
+    The status alone is not enough. A wrong base URL answers 404 to every request, and reading
+    that as "not there" made an unreachable bank look empty and ``reset()`` look done. The server
+    names the missing thing in ``detail``, as in ``Document not found``; an unknown path only
+    gives ``Not Found``.
+    """
+    from hindsight_client_api.exceptions import ApiException
+
+    if not isinstance(exc, ApiException) or exc.status != 404:
+        return False
+    try:
+        body = json.loads(exc.body or "")
+    except ValueError:
+        return False
+    detail = body.get("detail") if isinstance(body, dict) else None
+    return isinstance(detail, str) and detail.endswith(" not found")
 
 
 def _ancestor_scope_tags(norm_scope: str) -> list[str]:
@@ -205,39 +268,24 @@ def _build_item_tags(record: MemoryRecord, norm_scope: str, base_tags: list[str]
     return list(dict.fromkeys(tags))
 
 
-def _build_item_metadata(record: MemoryRecord, norm_scope: str) -> dict[str, str]:
-    """Serialize a ``MemoryRecord``'s structured fields into Hindsight's ``dict[str, str]`` metadata."""
-    meta: dict[str, str] = {
-        _META_SOURCE_MARKER: "crewai",
-        _META_SCOPE: norm_scope,
-        _META_CATEGORIES: json.dumps(list(record.categories)),
-        _META_IMPORTANCE: str(record.importance),
-        _META_PRIVATE: "true" if record.private else "false",
-        _META_CREATED_AT: _to_utc_aware(record.created_at).isoformat(),
-        _META_LAST_ACCESSED: _to_utc_aware(record.last_accessed).isoformat(),
-        _META_USER_JSON: json.dumps(record.metadata, default=str),
-    }
-    if record.source is not None:
-        meta[_META_RECORD_SOURCE] = record.source
-    return meta
-
-
-def _build_retain_item(record: MemoryRecord, base_tags: list[str] | None) -> dict[str, Any]:
-    """Convert one ``MemoryRecord`` into a ``Hindsight.retain_batch`` item payload."""
+def _build_retain_item(record: MemoryRecord, base_tags: list[str] | None) -> _RetainItem:
+    """Convert one ``MemoryRecord`` into a retain item."""
     norm_scope = normalize_scope_path(record.scope)
-    item: dict[str, Any] = {
-        "content": record.content,
-        "document_id": record.id,
-        "timestamp": _to_utc_aware(record.created_at),
-        "context": f"crewai:{norm_scope}",
-        "metadata": _build_item_metadata(record, norm_scope),
-        "tags": _build_item_tags(record, norm_scope, base_tags),
-    }
-    if record.private:
-        # Keep private observations scoped to the item's full tag set so private
-        # facts never consolidate into shared untagged observations.
-        item["observation_scopes"] = "combined"
-    return item
+    return _RetainItem(
+        content=record.content,
+        document_id=record.id,
+        attrs=_RecordAttributes(
+            scope=norm_scope,
+            categories=list(record.categories),
+            importance=record.importance,
+            source=record.source,
+            private=record.private,
+            created_at=record.created_at,
+            last_accessed=record.last_accessed,
+            user_metadata=record.metadata,
+        ),
+        tags=_build_item_tags(record, norm_scope, base_tags),
+    )
 
 
 def _parse_scope_from_meta_or_tags(raw_meta: Mapping[str, Any], tags: Sequence[str]) -> str:
@@ -391,20 +439,15 @@ def _build_recall_tag_filter(
             return _RecallTagFilter(tags=list(recall_tags), tags_match=recall_tags_match)
         return _RecallTagFilter()
 
-    leaves: list[dict[str, Any]] = []
+    groups: list[_TagGroup] = []
     if has_scope:
-        leaves.append({"tags": [f"{_SCOPE_TAG_PREFIX}{norm_scope}"], "match": "all_strict"})
+        groups.append(_TagGroup(tags=[f"{_SCOPE_TAG_PREFIX}{norm_scope}"], match="all_strict"))
     if categories:
-        leaves.append(
-            {
-                "tags": [f"{_CATEGORY_TAG_PREFIX}{cat}" for cat in categories],
-                "match": "any_strict",
-            }
-        )
+        groups.append(_TagGroup(tags=[f"{_CATEGORY_TAG_PREFIX}{cat}" for cat in categories], match="any_strict"))
     if recall_tags:
         strict_mode = _STRICT_MATCH_MAP.get(recall_tags_match, recall_tags_match)
-        leaves.append({"tags": list(recall_tags), "match": strict_mode})
-    return _RecallTagFilter(tag_groups=leaves)
+        groups.append(_TagGroup(tags=list(recall_tags), match=strict_mode))
+    return _RecallTagFilter(tag_groups=groups)
 
 
 def _absorb_fact_into_group(group: _MergedFactGroup, fact: Any) -> None:
@@ -599,6 +642,14 @@ class HindsightStorage:
         if mission:
             self._ensure_bank(self._bank_id)
 
+    def __deepcopy__(self, memo: dict[int, Any]) -> HindsightStorage:
+        """Return this storage itself.
+
+        CrewAI deep-copies a ``Memory`` with its storage. The locks and per-thread clients here
+        cannot be copied, and a copy would talk to the same bank anyway.
+        """
+        return self
+
     def _get_client(self, timeout: float = _REQUEST_TIMEOUT_SECONDS) -> Any:
         """Get or create the current worker thread's Hindsight client for ``timeout``.
 
@@ -652,7 +703,7 @@ class HindsightStorage:
     def _save_in_worker(self, records: list[MemoryRecord]) -> None:
         """Retain ``records`` synchronously on the worker thread via ``retain_batch``."""
         self._ensure_bank_in_worker(self._bank_id)
-        items = [_build_retain_item(record, self._tags) for record in records]
+        items = [_build_retain_item(record, self._tags).to_sdk() for record in records]
         self._get_client(_LONG_REQUEST_TIMEOUT_SECONDS).retain_batch(
             bank_id=self._bank_id,
             items=items,
@@ -689,35 +740,6 @@ class HindsightStorage:
         """Replace an existing record in Hindsight by re-retaining ``document_id = record.id``."""
         self.save([record])
 
-    def _build_recall_kwargs(
-        self,
-        query: str,
-        norm_scope: str,
-        categories: list[str] | None,
-    ) -> dict[str, Any]:
-        """Assemble keyword arguments for ``Hindsight.recall``."""
-        tag_filter = _build_recall_tag_filter(
-            norm_scope=norm_scope,
-            categories=categories,
-            recall_tags=self._recall_tags,
-            recall_tags_match=self._recall_tags_match,
-        )
-        kwargs: dict[str, Any] = {
-            "bank_id": self._bank_id,
-            "query": query,
-            "budget": self._budget,
-            "max_tokens": self._max_tokens,
-            # Observations are consolidated across documents, so they belong to no single record.
-            "types": list(_RECORD_FACT_TYPES),
-        }
-        if tag_filter.tag_groups is not None:
-            kwargs["tag_groups"] = tag_filter.tag_groups
-        elif tag_filter.tags is not None:
-            kwargs["tags"] = tag_filter.tags
-            if tag_filter.tags_match is not None:
-                kwargs["tags_match"] = tag_filter.tags_match
-        return kwargs
-
     def _search_in_worker(
         self,
         query: str,
@@ -729,10 +751,26 @@ class HindsightStorage:
     ) -> list[tuple[MemoryRecord, float]]:
         """Execute a single ``recall`` on the worker thread and score merged records."""
         norm_scope = normalize_scope_path(scope_prefix) if scope_prefix is not None else "/"
-        recall_kwargs = self._build_recall_kwargs(query, norm_scope, categories)
+        tag_filter = _build_recall_tag_filter(
+            norm_scope=norm_scope,
+            categories=categories,
+            recall_tags=self._recall_tags,
+            recall_tags_match=self._recall_tags_match,
+        )
+        groups = tag_filter.tag_groups
 
         try:
-            response = self._get_client().recall(**recall_kwargs)
+            response = self._get_client().recall(
+                bank_id=self._bank_id,
+                query=query,
+                budget=self._budget,
+                max_tokens=self._max_tokens,
+                # Observations are consolidated across documents, so they belong to no single record.
+                types=list(_RECORD_FACT_TYPES),
+                tags=tag_filter.tags,
+                tags_match=tag_filter.tags_match,
+                tag_groups=None if groups is None else [asdict(group) for group in groups],
+            )
         except Exception as exc:
             # Hindsight 1.0+ returns 404 on bank-scoped reads before the first retain creates the bank.
             if _is_not_found(exc):
@@ -886,7 +924,11 @@ class HindsightStorage:
         return headers
 
     async def _delete_doc_ids(self, doc_ids: Sequence[str]) -> int:
-        """Delete each document ID sequentially; HTTP 404 counts as 0 deleted."""
+        """Delete each document ID sequentially; an absent one counts as 0 deleted.
+
+        The server has no call that deletes several documents at once, so a failure can leave some
+        of them deleted. The error then says how many.
+        """
         client = self._get_client()
         deleted = 0
         for doc_id in doc_ids:
@@ -896,7 +938,9 @@ class HindsightStorage:
             except Exception as exc:
                 if _is_not_found(exc):
                     continue
-                raise
+                message = f"Failed to delete memories after {deleted} of {len(doc_ids)} were deleted"
+                logger.error("%s: %s", message, describe_error(exc))
+                raise HindsightError(f"{message}: {describe_error(exc)}") from exc
         return deleted
 
     async def _delete_in_worker(
@@ -1170,7 +1214,7 @@ class HindsightStorage:
     def _reset_bank_in_worker(self) -> None:
         """Delete the entire bank and recreate it if ``mission`` is configured.
 
-        A bank that does not exist is already empty, so HTTP 404 is not a failure.
+        A bank that does not exist is already empty, so that answer is not a failure.
         """
         try:
             self._get_client(_LONG_REQUEST_TIMEOUT_SECONDS).delete_bank(self._bank_id)
