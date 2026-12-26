@@ -397,6 +397,108 @@ def test_a_fact_split_by_the_repair_loses_its_causal_links() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected_whats"),
+    [
+        (
+            '[{"what":"A"},{,},{"what":"B"},{"what":"C"},'
+            '{"what":"D","causal_relations":[{"target_index":2,"relation_type":"caused_by"}]}]',
+            ["A", "B", "C", "D"],
+        ),
+        (
+            '[{"what":"A"}, {} ,{"what":"B"} ,'
+            '{"what":"C","causal_relations":[{"target_index":1,"relation_type":"caused_by"}]},,]',
+            ["A", "B", "C"],
+        ),
+        (
+            '[{"what":"A"},{,},"what":"B"},{"what":"C"},'
+            '{"what":"D","causal_relations":[{"target_index":2,"relation_type":"caused_by"}]}]',
+            ["A", "B", "C", "D"],
+        ),
+        (
+            '[{"what":"A"}, {} ,{"what":"B"},"what":"C",'
+            '{"what":"D","causal_relations":[{"target_index":2,"relation_type":"caused_by"}]}]',
+            ["A", "B", "C", "D"],
+        ),
+        (
+            '[{"what":"A"},{"what":"B"},,{"what":"C"},'
+            '{"what":"D","causal_relations":[{"target_index":2,"relation_type":"caused_by"}]}]',
+            ["A", "B", "C", "D"],
+        ),
+    ],
+    ids=[
+        "malformed-empty-entry",
+        "empty-entry-beside-damage",
+        "entry-dropped-and-brace-added",
+        "entry-dropped-and-both-braces-added",
+        "empty-slot",
+    ],
+)
+def test_an_empty_entry_dropped_by_the_repair_loses_causal_links(raw: str, expected_whats: list[str]) -> None:
+    """An empty object dropped during repair shifts every later index, so links are cleared."""
+    from hindsight_api.engine.retain.fact_extraction import _coerce_fact_response
+
+    coerced = _coerce_fact_response({"facts": raw})
+
+    assert coerced == {"facts": [{"what": what, "causal_relations": None} for what in expected_whats]}
+
+
+def test_a_split_beside_a_dropped_entry_loses_causal_links() -> None:
+    """One object more and one less leave the count as written, but the facts have moved."""
+    from hindsight_api.engine.retain.fact_extraction import _coerce_fact_response
+
+    # As written, target 2 is "B". After the repair, position 2 is the half without a text.
+    raw = (
+        '[{"what":"A"},{,},{"what":"B"},"when":"x"},'
+        '{"what":"C","causal_relations":[{"target_index":2,"relation_type":"caused_by"}]}]'
+    )
+
+    coerced = _coerce_fact_response({"facts": raw})
+
+    assert coerced == {
+        "facts": [
+            {"what": "A", "causal_relations": None},
+            {"what": "B", "causal_relations": None},
+            {"when": "x", "causal_relations": None},
+            {"what": "C", "causal_relations": None},
+        ]
+    }
+
+
+@pytest.mark.parametrize(
+    ("raw", "first_what"),
+    [
+        (
+            '[{"what": "A", "occurred_start": null}, '
+            '{"what": "B", "causal_relations": [{"target_index": 0, "relation_type": "caused_by"}]},]',
+            "A",
+        ),
+        (
+            '[{"what": "A { } \\" {", "occurred_start": null}, '
+            '{"what": "B", "causal_relations": [{"target_index": 0, "relation_type": "caused_by"}]},]',
+            'A { } " {',
+        ),
+    ],
+    ids=["trailing-comma", "brace-in-text"],
+)
+def test_a_repair_that_moves_no_fact_keeps_causal_links(raw: str, first_what: str) -> None:
+    """A repair that only drops a comma leaves the positions intact, and braces in strings do not count."""
+    from hindsight_api.engine.retain.fact_extraction import _coerce_fact_response
+
+    # JSON null keeps the reply off the Python-literal path so repair_json handles the comma.
+    coerced = _coerce_fact_response({"facts": raw})
+
+    assert coerced == {
+        "facts": [
+            {"what": first_what, "occurred_start": None},
+            {
+                "what": "B",
+                "causal_relations": [{"target_index": 0, "relation_type": "caused_by"}],
+            },
+        ]
+    }
+
+
 def test_text_facts_without_any_text_key_are_kept_for_verbatim_mode() -> None:
     """Verbatim replies carry no text, the chunk itself is stored."""
     from hindsight_api.engine.retain.fact_extraction import _coerce_fact_response

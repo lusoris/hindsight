@@ -2030,6 +2030,7 @@ _ENVELOPE_CORRECTION = (
 _JSON_STRING = r'"(?:[^"\\]|\\.)*"?'
 _JSON_STRING_OR_BRACKET = re.compile(_JSON_STRING + r"|[\[\]{}]", re.DOTALL)
 _JSON_SCALAR = re.compile(_JSON_STRING + r"|[^\s\[\]{},:]+", re.DOTALL)
+_JSON_TOKEN = re.compile(_JSON_STRING + r"|[\[\]{},]|[^\s\[\]{},:]+", re.DOTALL)
 _JSON_WHITESPACE = re.compile(r"\s*")
 _JSON_OPENERS = {"]": "[", "}": "{"}
 # The closing quotes are optional for the same reason: a comment may hold unpaired ones.
@@ -2164,6 +2165,27 @@ def _decoding_is_lossless(text: str, decoded: Any) -> bool:
     return written == kept
 
 
+def _json_structure(text: str) -> list[str]:
+    """The brackets, keys and values of JSON text in their order, plus a comma for each empty slot.
+
+    Commas and colons are left out, as the repair may add or drop them without moving a fact. A
+    comma with nothing before it is kept: nothing says whether the writer counted that slot.
+    """
+    structure: list[str] = []
+    previous = ""
+    for match in _JSON_TOKEN.finditer(text):
+        token = match.group()
+        if token == ",":
+            if previous in ("[", "{", ","):
+                structure.append(token)
+        elif token in ("[", "]", "{", "}"):
+            structure.append(token)
+        else:
+            structure.append(json.dumps(json.loads(token), ensure_ascii=False))
+        previous = token
+    return structure
+
+
 def _holds_a_fact(value: Any, own_fields: Mapping[str, LabelGroup | MapField] | None = None) -> bool:
     """Whether a decoded value is an object with a key of a fact, or contains one.
 
@@ -2269,6 +2291,7 @@ def _decode_stringified_facts(raw: str, labels: EntityLabelsConfig | None) -> li
     # plain ValueError on an integer with too many digits. Escaping from here, either
     # one would end a batch before the results of its other chunks are read.
     repaired = False
+    facts_moved = False
     try:
         parts = _split_json_values(text)
         if len(parts) > 1:
@@ -2288,6 +2311,7 @@ def _decode_stringified_facts(raw: str, labels: EntityLabelsConfig | None) -> li
                 if not decoded or not _decoding_is_lossless(text, decoded):
                     return None
                 repaired = True
+                facts_moved = _json_structure(text) != _json_structure(json.dumps(decoded))
         entries = decoded
         if isinstance(decoded, dict):
             if isinstance(decoded.get("facts"), list):
@@ -2304,9 +2328,12 @@ def _decode_stringified_facts(raw: str, labels: EntityLabelsConfig | None) -> li
         facts = [_DecodedFact.model_validate(item) for item in sanitize_value(entries)]
     except (ValueError, RecursionError):
         return None
-    if repaired and not all(fact.names_a_text for fact in facts):
-        # The repair split a fact in two, which moves every later position. The entry
-        # without a text is reported by the callers.
+    if facts_moved:
+        # The repair split a fact in two or dropped an empty entry, which moves every later
+        # position. A link names its target by position, so it could point to the wrong fact.
+        # The entry that a split leaves without a text is reported by the callers. Looking for
+        # such an entry and counting the objects were not enough: one entry dropped and one
+        # added leave the count, and even the order of the brackets, as written.
         return [fact.without_causal_links() for fact in facts]
     return facts
 
