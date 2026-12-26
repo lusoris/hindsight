@@ -38,7 +38,7 @@ jobs:
       # Exits non-zero on any finding the config does not except, and on a
       # failed scan.
       - name: Scan lockfiles
-        uses: google/osv-scanner-action/osv-scanner-action@a2b667c3c1f146327c5e3ec33cc24173895ae77e # v2.8.0
+        uses: google/osv-scanner-action/osv-scanner-action@b063649de1d90608953d3544d68935524358a428 # v2.8.1
         with:
           scan-args: |-
             --recursive
@@ -49,7 +49,7 @@ jobs:
       # config instead. The job fails on the check either way.
       - name: Scan lockfiles without exceptions
         if: ${{ failure() && steps.exceptions.outcome == 'failure' }}
-        uses: google/osv-scanner-action/osv-scanner-action@a2b667c3c1f146327c5e3ec33cc24173895ae77e # v2.8.0
+        uses: google/osv-scanner-action/osv-scanner-action@b063649de1d90608953d3544d68935524358a428 # v2.8.1
         with:
           scan-args: |-
             --config=/dev/null
