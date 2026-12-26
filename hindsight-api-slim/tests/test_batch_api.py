@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from hindsight_api.config import HindsightConfig
+from hindsight_api.engine.operation_metadata import RetainExtractionErrors
 from hindsight_api.engine.retain.fact_extraction import (
     RetainContent,
     extract_facts_from_contents,
@@ -1092,3 +1093,116 @@ async def test_batch_api_sanitizes_model_authored_text(mock_llm_config, hindsigh
     assert facts[0].fact_text.encode("utf-8")  # raised UnicodeEncodeError before the fix
     assert "Alex laughed" in facts[0].fact_text
     assert facts[0].entities == ["Alex"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("facts_text", "expected_facts", "expected_errors"),
+    [
+        ('[{"what": "Alice visited Paris", "fact_type": "world"},]', 1, []),
+        ("no facts were found", 0, ["chunk_0: LLM reply had no top-level 'facts' list (dict)"]),
+        (
+            '[{"what": "a", "entities": {[]}}, {"what": "b"}, {"what": "c"}]',
+            0,
+            ["chunk_0: LLM reply had no top-level 'facts' list (dict)"],
+        ),
+        ('[{"what": 42}]', 0, ["chunk_0: LLM reply had no top-level 'facts' list (dict)"]),
+        ('[{"what": "a", "entities": [1]}]', 0, ["chunk_0: LLM reply had no top-level 'facts' list (dict)"]),
+        ('[{"what": "a", "labels": {"fact_type": "x"}}]', 1, []),
+        ('[{"what": "N/A"}]', 0, ["chunk_0: LLM reply had no top-level 'facts' list (dict)"]),
+        ("[]", 0, ["chunk_0: LLM reply had no top-level 'facts' list (dict)"]),
+    ],
+    ids=[
+        "repairable",
+        "unrepairable",
+        "repair-would-lose-a-fact",
+        "number-as-text",
+        "number-as-an-entity",
+        "label-named-like-a-fact-key",
+        "only-empty-texts",
+        "empty-array",
+    ],
+)
+async def test_batch_api_handles_stringified_facts(
+    mock_llm_config: MagicMock,
+    test_contents: list[RetainContent],
+    hindsight_config: HindsightConfig,
+    facts_text: str,
+    expected_facts: int,
+    expected_errors: list[str],
+) -> None:
+    """A ``facts`` value sent as text is decoded; text without facts is an extraction
+    error, because the batch path cannot re-ask and would otherwise report 0 facts."""
+    hindsight_config.entity_labels = [{"key": "fact_type", "type": "text"}]
+    mock_llm_config._provider_impl.supports_batch_api = AsyncMock(return_value=True)
+    mock_llm_config._provider_impl.submit_batch = AsyncMock(return_value={"batch_id": "batch_string_facts"})
+    mock_llm_config._provider_impl.get_batch_status = AsyncMock(
+        return_value={"status": "completed", "request_counts": {"total": 1, "completed": 1, "failed": 0}}
+    )
+    mock_llm_config._provider_impl.retrieve_batch_results = AsyncMock(
+        return_value=[
+            {
+                "custom_id": "chunk_0",
+                "response": {
+                    "body": {
+                        "choices": [{"message": {"content": json.dumps({"facts": facts_text})}}],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+                    }
+                },
+            }
+        ]
+    )
+
+    recorded: list[str] = []
+
+    async def _capture(pool: None, operation_id: None, schema: None, errors: RetainExtractionErrors) -> None:
+        """Keep the messages that would be written to the operation."""
+        recorded.extend(errors.sample)
+
+    with patch(
+        "hindsight_api.engine.retain.fact_extraction._write_batch_extraction_errors",
+        side_effect=_capture,
+    ):
+        extraction = await extract_facts_from_contents_batch_api(
+            contents=[test_contents[0]],
+            llm_config=mock_llm_config,
+            config=hindsight_config,
+            pool=None,
+            operation_id=None,
+            schema=None,
+        )
+
+    assert len(extraction.facts) == expected_facts
+    assert extraction.chunks[0].fact_count == expected_facts
+    assert recorded == expected_errors
+
+
+@pytest.mark.asyncio
+async def test_batch_api_keeps_causal_links_on_their_fact(
+    mock_llm_config: MagicMock, test_contents: list[RetainContent], hindsight_config: HindsightConfig
+) -> None:
+    """A skipped fact must not move the links of later facts, as in the streaming path."""
+    hindsight_config.retain_extract_causal_links = True
+    links = [{"target_index": index, "relation_type": "caused_by"} for index in (0, 1.0, 3, "2", True)]
+    reply = [{"what": "N/A"}, {"what": "a"}, {"what": "b"}, {"what": "c", "causal_relations": links}]
+    mock_llm_config._provider_impl.supports_batch_api = AsyncMock(return_value=True)
+    mock_llm_config._provider_impl.submit_batch = AsyncMock(return_value={"batch_id": "batch_causal"})
+    mock_llm_config._provider_impl.get_batch_status = AsyncMock(
+        return_value={"status": "completed", "request_counts": {"total": 1, "completed": 1, "failed": 0}}
+    )
+    body = {"choices": [{"message": {"content": json.dumps({"facts": reply})}}]}
+    mock_llm_config._provider_impl.retrieve_batch_results = AsyncMock(
+        return_value=[{"custom_id": "chunk_0", "response": {"body": body}}]
+    )
+
+    extraction = await extract_facts_from_contents_batch_api(
+        contents=[test_contents[0]],
+        llm_config=mock_llm_config,
+        config=hindsight_config,
+        pool=None,
+        operation_id=None,
+        schema=None,
+    )
+
+    assert [fact.fact_text for fact in extraction.facts] == ["a", "b", "c"]
+    assert [relation.target_fact_index for relation in extraction.facts[2].causal_relations] == [0]

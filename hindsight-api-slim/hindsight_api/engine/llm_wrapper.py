@@ -340,7 +340,7 @@ def sanitize_value(value: Any) -> Any:
 _JSON_CONTROL_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t", "\b": "\\b", "\f": "\\f"}
 
 
-def _escape_control_chars_in_json(text: str) -> str:
+def escape_control_chars_in_json(text: str) -> str:
     """Make raw control characters inside JSON string values parseable.
 
     ``json.loads`` rejects an unescaped control character in a string. Models
@@ -382,6 +382,23 @@ def _escape_control_chars_in_json(text: str) -> str:
     return "".join(out)
 
 
+# The opening line of a code fence, up to where the content starts. A line with a bracket or a
+# quote holds content, unless the quotes belong to an attribute such as title="reply.json".
+# Dropping the line whole, as was done before, lost every fact written on it.
+_FENCE_OPENING = re.compile(r"""```(?:(?:[^\n\[\]{}"']|="[^"\n]*"|='[^'\n]*')*\n|[ \t]*[\w+-]*)""")
+
+
+def strip_json_fence(raw: str) -> str:
+    """Strip surrounding whitespace and a Markdown code fence (```json ... ```) from LLM output."""
+    text = raw.strip()
+    if opening := _FENCE_OPENING.match(text):
+        text = text[opening.end() :]
+        if text.endswith("```"):
+            text = text[:-3]
+        text = text.strip()
+    return text
+
+
 def parse_llm_json(raw: str) -> Any:
     """
     Robustly parse JSON returned by an LLM.
@@ -417,14 +434,7 @@ def parse_llm_json(raw: str) -> Any:
         json.JSONDecodeError: If the text cannot be parsed even after cleanup
             and structural repair (e.g. repair yields an empty result).
     """
-    text = raw.strip()
-
-    # Strip markdown code fences (some models wrap JSON in ```json ... ```)
-    if text.startswith("```"):
-        text = text.split("\n", 1)[1] if "\n" in text else text[3:]
-        if text.endswith("```"):
-            text = text[:-3]
-        text = text.strip()
+    text = strip_json_fence(raw)
 
     try:
         return sanitize_value(json.loads(text))
@@ -435,7 +445,7 @@ def parse_llm_json(raw: str) -> Any:
         # with a space silently welds a markdown table or list onto one line
         # (#3361). Control characters *outside* a string are noise and are
         # dropped, since nothing meaningful can sit between JSON tokens.
-        cleaned = _escape_control_chars_in_json(text)
+        cleaned = escape_control_chars_in_json(text)
 
     try:
         return sanitize_value(json.loads(cleaned))

@@ -228,7 +228,7 @@ async def test_auto_split_preserves_extraction_prompt():
             first_attempt = False
             raise OutputTooLongError("Output too long")
         split_calls.append(kwargs)
-        return [{"what": "extracted"}], TokenUsage()
+        return [Fact(fact="extracted", fact_type="world")], TokenUsage()
 
     with (
         patch.object(fact_extraction, "_extract_facts_from_chunk", side_effect=mock_extract_chunk),

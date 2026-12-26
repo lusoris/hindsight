@@ -13,7 +13,9 @@ from hindsight_api.engine.response_models import LLMCallResult, TokenUsage
 from hindsight_api.engine.retain.fact_extraction import ExtractionPrompt
 import dataclasses
 import json
+import time
 from datetime import datetime, timezone
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -291,6 +293,449 @@ async def test_missing_facts_key_retries_with_correction():
     assert llm_config.call.call_count == 2
     retry_messages = llm_config.call.call_args_list[1].kwargs["messages"]
     assert retry_messages[-1] == {"role": "user", "content": _ENVELOPE_CORRECTION}
+
+
+_FACT = '{"what": "%s", "when": "N/A", "where": "N/A", "who": "N/A", "why": "N/A", "fact_type": "world"}'
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (f"[{_FACT % 'a'}, {_FACT % 'b'}]", ["a", "b"]),
+        (f"[{_FACT % 'a'}, {_FACT % 'b'},]", ["a", "b"]),
+        (f"[{_FACT % 'a'}}}, {_FACT % 'b'}]", ["a", "b"]),
+        (f"[{(_FACT % 'a')[:-1]}, {_FACT % 'b'}]", ["a", "b"]),
+        # The structural repair alone keeps only the last of these arrays.
+        (f"[{_FACT % 'a'}][{_FACT % 'b'}]", ["a", "b"]),
+        (f"[{_FACT % 'a'}]\n[]\n[{_FACT % 'b'}]", ["a", "b"]),
+        (_FACT % "a", ["a"]),
+        (f"```json\n[{_FACT % 'a'}][{_FACT % 'b'}]\n```", ["a", "b"]),
+        # JSON on the opening line of the fence, which used to be dropped with it.
+        ('```json [{"what": "a"},\n{"what": "b"}]\n```', ["a", "b"]),
+        ('``` [{"what": "a"}, {"what": "b"},\n{"what": "c"}]\n```', ["a", "b", "c"]),
+        ('```[{"what": "a"},\n{"what": "b"}]```', ["a", "b"]),
+        ('```{"what": "a"}\n{"what": "b"}```', ["a", "b"]),
+        ('```[{"what": "a"}]\n[{"what": "b"}]```', ["a", "b"]),
+        ("```python [{'what': 'a'},\n{'what': 'b'}]\n```", ["a", "b"]),
+        ('[{"what": "a ] } [ \\" {"}, {"what": "b"},]', ['a ] } [ " {', "b"]),
+        (json.dumps({"facts": [{"what": "a"}, {"what": "b"}]}), ["a", "b"]),
+        ("[{'what': 'a ]'}, {'what': 'b'}]", ["a ]", "b"]),
+        ("""[{'what': "Bob's } dog", 'when': None}, {'what': 'b',},]""", ["Bob's } dog", "b"]),
+        ('[{"what": "N/A"}, {"what": "b"}]', ["N/A", "b"]),
+        ('[{"what": "a", "entities": [{"text": "Alice"}]}]', ["a"]),
+        ("[{'what': 'a\tb # c'}]", ["a\tb # c"]),
+        ("[{'what': 'a\\n\\u00e9\\xe9'}]", ["a\n\u00e9\u00e9"]),
+    ],
+    ids=[
+        "valid",
+        "trailing-comma",
+        "extra-brace",
+        "missing-brace",
+        "concatenated-arrays",
+        "arrays-on-lines",
+        "lone-object",
+        "fenced-arrays",
+        "fence-with-tag-and-json-on-one-line",
+        "fence-with-two-facts-on-its-line",
+        "fence-without-a-tag",
+        "fence-with-lone-objects",
+        "fence-with-arrays-on-lines",
+        "fence-with-single-quotes",
+        "brackets-in-strings",
+        "whole-reply-in-facts",
+        "bracket-in-single-quotes",
+        "mixed-quotes",
+        "one-empty-text",
+        "entity-with-a-text",
+        "tab-and-hash-in-single-quotes",
+        "escapes-in-single-quotes",
+    ],
+)
+def test_stringified_facts_are_decoded(raw: str, expected: list[str]) -> None:
+    """A ``facts`` value that arrives as JSON text is decoded, other keys are kept."""
+    from hindsight_api.engine.retain.fact_extraction import _coerce_fact_response
+
+    coerced = _coerce_fact_response({"facts": raw, "extra": 1})
+
+    assert coerced is not None
+    assert [fact["what"] for fact in coerced["facts"]] == expected
+    assert coerced["extra"] == 1
+
+
+def test_causal_links_survive_only_where_their_target_is_certain() -> None:
+    """A position in a later back-to-back array may count from either start, so it is dropped."""
+    from hindsight_api.engine.retain.fact_extraction import _coerce_fact_response
+
+    linked = '{"what": "%s", "causal_relations": [{"target_index": 0, "relation_type": "caused_by"}]}'
+    raw = f"[{_FACT % 'a'}, {linked % 'b'}][{_FACT % 'c'}, {linked % 'd'}]"
+
+    coerced = _coerce_fact_response({"facts": raw})
+
+    assert coerced is not None
+    links = {fact["what"]: fact.get("causal_relations") for fact in coerced["facts"]}
+    assert links == {"a": None, "b": [{"target_index": 0, "relation_type": "caused_by"}], "c": None, "d": None}
+
+
+def test_a_fact_split_by_the_repair_loses_its_causal_links() -> None:
+    """A field closed too early becomes an entry of its own, so later positions no longer match."""
+    from hindsight_api.engine.retain.fact_extraction import _coerce_fact_response
+
+    raw = (
+        '[{"what": "a"}, "who": "x"}, {"what": "b"},'
+        ' {"what": "c", "causal_relations": [{"target_index": 1, "relation_type": "caused_by"}]}]'
+    )
+
+    coerced = _coerce_fact_response({"facts": raw})
+
+    assert coerced == {
+        "facts": [
+            {"what": "a", "causal_relations": None},
+            {"who": "x", "causal_relations": None},
+            {"what": "b", "causal_relations": None},
+            {"what": "c", "causal_relations": None},
+        ]
+    }
+
+
+def test_text_facts_without_any_text_key_are_kept_for_verbatim_mode() -> None:
+    """Verbatim replies carry no text, the chunk itself is stored."""
+    from hindsight_api.engine.retain.fact_extraction import _coerce_fact_response
+
+    raw = '[{"entities": ["Alice"], "occurred_start": null, "topic": "x"}]'
+
+    assert _coerce_fact_response({"facts": raw}) == {
+        "facts": [{"entities": ["Alice"], "occurred_start": None, "topic": "x"}]
+    }
+
+
+_LABELS = [
+    {"key": "fact_type", "type": "text"},
+    {"key": "part", "type": "map", "fields": {"what": {"type": "text"}}},
+]
+
+
+@pytest.mark.parametrize(
+    ("labels", "accepted"),
+    [
+        ({"fact_type": "preference"}, True),
+        ({"part": {"what": "wheel"}}, True),
+        ({"part": [{"what": "wheel"}, {"what": "door"}]}, True),
+        ({"part": {"factual_core": "b"}}, False),
+        ({"other": [{"what": "b"}]}, False),
+        ({"part": {"other": {"what": "b"}}}, False),
+        ({"part": {"what": {"what": "b"}}}, False),
+        ({"fact_type": {"fact_type": "b"}}, False),
+        ({"what": "b"}, False),
+    ],
+    ids=[
+        "label",
+        "field-of-a-map",
+        "field-of-a-list-of-maps",
+        "not-configured",
+        "field-under-another-label",
+        "field-under-another-field",
+        "field-inside-itself",
+        "label-inside-itself",
+        "field-as-a-label",
+    ],
+)
+def test_label_names_do_not_count_as_a_buried_fact(labels: dict[str, Any], accepted: bool) -> None:
+    """A bank may name its labels like the keys of a fact."""
+    from hindsight_api.engine.retain.fact_extraction import _coerce_fact_response
+
+    facts = [{"what": "a", "labels": labels}]
+
+    assert _coerce_fact_response({"facts": json.dumps(facts)}, _LABELS) == ({"facts": facts} if accepted else None)
+    assert _coerce_fact_response({"facts": json.dumps(facts)}) is None
+    outside = [{"what": "a", "details": labels}]
+    assert _coerce_fact_response({"facts": json.dumps(outside)}, _LABELS) is None
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "{" * 100_000 + "]" * 100_000,
+        '["' + '\\"' * 100_000,
+        "['" + "\\'" * 100_000,
+        "[{'what': 'a'}] #" + "\\'" * 100_000,
+        "[]" * 100_000,
+        "[,]" * 60_000,
+    ],
+    ids=[
+        "brackets",
+        "unterminated-string",
+        "unterminated-single-quotes",
+        "quotes-in-a-comment",
+        "empty-arrays",
+        "malformed-arrays",
+    ],
+)
+def test_repetitive_text_is_refused_quickly(raw: str) -> None:
+    """A looping model must not block the event loop: a quadratic scan took about 50 s for the first text."""
+    from hindsight_api.engine.retain.fact_extraction import _coerce_fact_response
+
+    # Processor time: on a busy machine the elapsed time of the linear scan passed the limit too.
+    started = time.process_time()
+
+    assert _coerce_fact_response({"facts": raw}) is None
+    assert time.process_time() - started < 5
+
+
+@pytest.mark.parametrize("raw", ["[]", " [ ] ", "```json\n[]\n```", '{"facts": []}'])
+def test_an_empty_array_sent_as_text_is_no_extraction(raw: str) -> None:
+    """Accepted, it would replace the earlier facts of a changed chunk with none."""
+    from hindsight_api.engine.retain.fact_extraction import _coerce_fact_response
+
+    assert _coerce_fact_response({"facts": raw}) is None
+    assert _coerce_fact_response({"facts": []}) == {"facts": []}
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "no facts were found",
+        "[",
+        '["a", "b"]',
+        "42",
+        "[] 42",
+        "[] []",
+        # Cut off inside the second fact, and right after a complete one.
+        f'[{_FACT % "a"}, {{"what":',
+        f"[{_FACT % 'a'},",
+        # Back to back and malformed: the repair would keep only the second array.
+        f"[{_FACT % 'a'},][{_FACT % 'b'}]",
+        # The brackets close, but the repair writes later facts into the entities of "a".
+        '[{"what": "a", "entities": ["x":]}, {"what": "b"}, {"what": "c"}]',
+        '[{"what": "a", "entities": {[]}}, {"what": "b"}, {"what": "c"}]',
+        # Every value survives the repair here, but fact "b" is written inside fact "a".
+        '[{"what": "a", "entities": [{"text": "x"}, {"what": "b"}]}, {"what": "c"},]',
+        # The same in valid JSON, and beside the list of a whole reply.
+        '[{"what": "a", "entities": [{"what": "b"}]}]',
+        '{"facts": [{"what": "a"}], {"what": "b"}}',
+        '{"facts": [{"what": "a"}], {"text": "b"}}',
+        # Brackets missing between two facts: one object, where "b" replaces "a".
+        '[{"what": "a", "entities": ["x"}, "what": "b"}]',
+        '[{"what": "a", "entities": ["x"], "what": "b"}]',
+        "[{'what': 'a', 'entities': ['x'], 'what': 'b'}]",
+        # An object that is neither a fact nor the reply itself.
+        "{}",
+        '{"note": "nothing to extract"}',
+        # Texts and lists of a wrong type, which the callers would raise on.
+        '[{"what": 42}, {"what": "b"}]',
+        '[{"what": "a", "why": ["b"]}]',
+        '[{"what": "a", "causal_relations": 1}]',
+        '[{"what": "a", "from_attachments": 1}]',
+        '[{"what": "a", "entities": 1}]',
+        '[{"what": "a", "entities": [1]}]',
+        # Every text is empty: accepted, the chunk would count as one without facts.
+        '[{"what": "N/A"}, {"what": ""}, {"text": null}]',
+        # Single quotes: cut off, and a missing comma that Python reads as one longer string.
+        "[{'what': 'a ]",
+        "[{'what': 'a'}, {'what': 'b ]'",
+        "[{'what': 'a', 'entities': ['Alice' 'Bob']}]",
+        "[{'what': 'Alice likes tea' r'Bob likes coffee'}]",
+        "[{'what': 'Alice likes tea' u'Bob likes coffee'}]",
+        "[{'what': u'Alice likes tea'R\"Bob likes coffee\"}]",
+        # Python that has no counterpart in JSON: a comment, a tuple and bytes.
+        """[] # [{"what": "b\"""",
+        '[{"what": "a"}] # [{"what": "b"',
+        '[{"what": "a", "details": ({"what": "b"},)}]',
+        "[{'what': 'a', 'details': b'x'}]",
+        "[{'what': 'a', 'entities': {'x'}}]",
+        # A fact inside another one that only the older key gives away.
+        '[{"text": "a", "details": {"text": "b"}}]',
+        # A damaged key hides fact "c" in the links of "b", or a second text beside "a".
+        '[{"what": "a"}, {"what": "b", "causal_relations": [{"target_index": 0, "relation_type": "caused_by"}" what": "c"}]',
+        '[{"what": "a", " what": "b"}]',
+        '[{"what": "a", "details": {"}, {What": "b"}}]',
+        # Python would alter these texts.
+        "[{'what': 'a \\ud83d\\ude00'}]",
+        "[{'what': 'a\\/b'}]",
+        "[{'what': 'a\nb'}]",
+        # The same emoji in JSON, where the repair of the comma alters it.
+        '[{"what": "a \\ud83d\\ude00"},]',
+        # Removing the escaped NUL from the second key would overwrite fact "a", or hide fact "b".
+        '[{"what": "a", "\\u0000what": "b"}]',
+        '[{"what": "a", "details": {"\\u0000what": "b"}}]',
+        # Decoder limits: RecursionError, and ValueError for an integer with too many digits.
+        "[" * 100_000 + "]" * 100_000,
+        f'[{{"what": {"9" * 5000}}}]',
+    ],
+    ids=[
+        "empty",
+        "prose",
+        "open-bracket",
+        "strings",
+        "number",
+        "array-and-number",
+        "two-empty-arrays",
+        "cut-inside-a-fact",
+        "cut-after-a-fact",
+        "malformed-concatenation",
+        "entity-without-a-value",
+        "array-as-a-key",
+        "fact-inside-a-fact",
+        "fact-inside-a-fact-in-valid-json",
+        "fact-beside-the-facts",
+        "text-beside-the-facts",
+        "merged-facts",
+        "merged-facts-in-valid-json",
+        "merged-facts-in-single-quotes",
+        "empty-object",
+        "object-without-a-fact",
+        "number-as-text",
+        "list-as-reason",
+        "number-as-causal-links",
+        "number-as-attachments",
+        "number-as-entities",
+        "number-as-an-entity",
+        "only-empty-texts",
+        "single-quotes-cut-in-a-text",
+        "single-quotes-cut-after-a-text",
+        "single-quotes-missing-comma",
+        "adjacent-raw-string",
+        "adjacent-unicode-string",
+        "adjacent-strings-that-both-have-a-prefix",
+        "empty-array-and-comment",
+        "fact-and-comment",
+        "fact-inside-a-tuple",
+        "bytes",
+        "set",
+        "fact-with-the-older-key-inside-another",
+        "fact-under-a-damaged-key-in-the-links",
+        "second-text-under-a-damaged-key",
+        "fact-under-a-key-with-brackets",
+        "emoji-escape-in-single-quotes",
+        "json-escape-in-single-quotes",
+        "line-break-in-single-quotes",
+        "emoji-escape-and-trailing-comma",
+        "key-made-equal-by-sanitizing",
+        "fact-hidden-by-sanitizing",
+        "deep-nesting",
+        "huge-integer",
+    ],
+)
+def test_text_without_a_facts_array_is_a_broken_envelope(raw: str) -> None:
+    """Text that holds no complete facts array must not pass as an extraction."""
+    from hindsight_api.engine.retain.fact_extraction import _coerce_fact_response
+
+    assert _coerce_fact_response({"facts": raw}) is None
+
+
+@pytest.mark.asyncio
+async def test_stringified_facts_need_no_second_call() -> None:
+    """Decodable text is accepted on the first attempt instead of being re-asked."""
+    from hindsight_api.engine.retain.fact_extraction import _extract_facts_from_chunk
+
+    # The label is named like a key of a fact, which only the configuration of the bank can tell.
+    raw = '[{"what": "Alice visited Paris", "fact_type": "world", "labels": {"fact_type": "trip"}},]'
+    llm_config = _make_llm_config(mock_response={"facts": raw})
+    with patch(
+        "hindsight_api.engine.retain.fact_extraction._build_extraction_prompt_and_schema",
+        return_value=ExtractionPrompt(system_prompt="system prompt", response_schema=MagicMock()),
+    ):
+        facts, _usage = await _extract_facts_from_chunk(
+            chunk="Alice visited Paris in 2023.",
+            chunk_index=0,
+            total_chunks=1,
+            event_date=datetime(2023, 1, 1, tzinfo=timezone.utc),
+            context="",
+            llm_config=llm_config,
+            config=dataclasses.replace(_make_config(), entity_labels=_LABELS),
+            agent_name="test-agent",
+        )
+
+    assert [fact.fact for fact in facts] == ["Alice visited Paris"]
+    assert facts[0].entities == ["fact_type:trip"]
+    assert llm_config.call.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_text", [False, True], ids=["list", "text"])
+async def test_causal_links_follow_their_fact_when_an_earlier_one_is_skipped(as_text: bool) -> None:
+    """Links name positions in the reply, so skipping a fact must not move them to another one."""
+    from hindsight_api.engine.retain.fact_extraction import _extract_facts_from_chunk
+
+    reply = [
+        {"what": "N/A"},
+        {"what": "a"},
+        {"what": "b"},
+        {
+            "what": "c",
+            "causal_relations": [
+                {"target_index": 0, "relation_type": "caused_by"},
+                {"target_index": 1, "relation_type": "caused_by"},
+                {"target_index": 3, "relation_type": "caused_by"},
+                {"target_index": "2", "relation_type": "caused_by"},
+                {"target_index": True, "relation_type": "caused_by"},
+            ],
+        },
+    ]
+    config = dataclasses.replace(_make_config(), retain_extract_causal_links=True)
+    with patch(
+        "hindsight_api.engine.retain.fact_extraction._build_extraction_prompt_and_schema",
+        return_value=ExtractionPrompt(system_prompt="system prompt", response_schema=MagicMock()),
+    ):
+        facts, _usage = await _extract_facts_from_chunk(
+            chunk="x",
+            chunk_index=0,
+            total_chunks=1,
+            event_date=datetime(2023, 1, 1, tzinfo=timezone.utc),
+            context="",
+            llm_config=_make_llm_config(mock_response={"facts": json.dumps(reply) if as_text else reply}),
+            config=config,
+            agent_name="test-agent",
+        )
+
+    assert [fact.fact for fact in facts] == ["a", "b", "c"]
+    assert [relation.target_fact_index for relation in facts[2].causal_relations or []] == [0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_text", [False, True], ids=["list", "text"])
+async def test_causal_links_stay_in_their_part_of_a_split_chunk(as_text: bool) -> None:
+    """Each part numbers its facts from zero, storage reads the positions in the whole chunk."""
+    from hindsight_api.engine.llm_wrapper import OutputTooLongError
+    from hindsight_api.engine.retain.fact_extraction import _extract_facts_with_auto_split
+
+    turns = [{"role": "user", "content": f"topic {number} " + "x" * 600} for number in range(4)]
+
+    async def reply_to_one_turn(**kwargs: Any) -> LLMCallResult:
+        """Refuse until a single turn is left, so the first split is split again."""
+        text = str(kwargs["messages"][1]["content"])
+        topics = [number for number in range(4) if f"topic {number}" in text]
+        if len(topics) > 1:
+            raise OutputTooLongError("too long")
+        reply = [
+            {"what": f"cause {topics[0]}"},
+            {"what": f"effect {topics[0]}", "causal_relations": [{"target_index": 0, "relation_type": "caused_by"}]},
+        ]
+        return LLMCallResult(content={"facts": json.dumps(reply) if as_text else reply}, usage=TokenUsage())
+
+    llm_config = _make_llm_config(mock_response={})
+    llm_config.call = AsyncMock(side_effect=reply_to_one_turn)
+    with patch(
+        "hindsight_api.engine.retain.fact_extraction._build_extraction_prompt_and_schema",
+        return_value=ExtractionPrompt(system_prompt="system prompt", response_schema=MagicMock()),
+    ):
+        facts, _usage = await _extract_facts_with_auto_split(
+            chunk=json.dumps(turns),
+            chunk_index=0,
+            total_chunks=1,
+            event_date=datetime(2023, 1, 1, tzinfo=timezone.utc),
+            context="",
+            llm_config=llm_config,
+            config=dataclasses.replace(_make_config(), retain_extract_causal_links=True),
+            agent_name="test-agent",
+        )
+
+    links = [
+        (fact.fact, facts[relation.target_fact_index].fact)
+        for fact in facts
+        for relation in fact.causal_relations or []
+    ]
+    assert links == [(f"effect {number}", f"cause {number}") for number in range(4)]
 
 
 @pytest.mark.asyncio
