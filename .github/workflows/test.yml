@@ -333,6 +333,8 @@ jobs:
             - 'scripts/check-scanner-suppressions.*'
             # test_check_osv_config.py tests the OSV trigger check.
             - 'scripts/check-osv-config.py'
+            # test_check_integration_lockfiles.py runs this check on small repositories.
+            - 'scripts/check-integration-lockfiles.sh'
             # test_check_scanner_suppressions.py judges this file's real suppression marker.
             - 'hindsight-control-plane/src/lib/knowledge-base-proxy.ts'
             # test-dev checks the root ruff config against the packages
@@ -1487,7 +1489,7 @@ jobs:
     - name: Set up Node.js
       uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
-        node-version: '20'
+        node-version: '22'
         cache: 'npm'
         cache-dependency-path: package-lock.json
 

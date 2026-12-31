@@ -4,6 +4,11 @@
 # dependencies from a public npm registry — not from a monorepo workspace
 # symlink, a `file:` URL, or a relative path.
 #
+# One link is accepted: a package committed inside the integration's own
+# directory (coding-agents/compat/opencode-util). `npm ci` finds it in every
+# checkout, the release runner included. A link that leaves the directory, one
+# git does not track, and any @vectorize-io package still fail.
+#
 # Why this matters: integrations are published by `.github/workflows/
 # release-integration.yml`, which runs `npm ci && npm run build` inside the
 # integration directory. If the lockfile points at a workspace path whose
@@ -48,16 +53,40 @@ for lockfile in "${lockfiles[@]}"; do
   integration="$(basename "$(dirname "$lockfile")")"
 
   violations="$(python3 - "$lockfile" <<'PY'
-import json, sys
+import json, posixpath, subprocess, sys
 
 path = sys.argv[1]
+integration_dir = posixpath.dirname(path)
+
+
+def is_committed_here(name, target):
+    """Whether a link leads to a package that git tracks inside this integration."""
+    target = posixpath.normpath(target)
+    if target in (".", "..") or target.startswith(("/", "../")):
+        return False
+    manifest = posixpath.join(integration_dir, target, "package.json")
+    # Literal: as a pattern, an untracked `util[1]` would match a tracked `util1`.
+    command = ["git", "--literal-pathspecs", "ls-files", "--stage", "--", manifest]
+    tracked = subprocess.run(command, capture_output=True, check=True, text=True).stdout
+    # Mode 100 is a regular file. A tracked symlink (120000) can lead to a file
+    # that git does not track; an untracked manifest prints nothing.
+    if not tracked.startswith("100"):
+        return False
+    # The link name can be an npm alias, so the package's own name counts too.
+    with open(manifest) as f:
+        own_name = json.load(f).get("name", "")
+    return not any(n.startswith("@vectorize-io/") for n in (name.rpartition("node_modules/")[2], own_name))
+
+
 with open(path) as f:
     data = json.load(f)
 
 bad = []
 for name, info in data.get("packages", {}).items():
-    # Only check actual node_modules entries. The root entry is "".
-    if not name.startswith("node_modules/"):
+    # Only check actual node_modules entries, those below a linked package
+    # (compat/x/node_modules/y) included. The root entry is "", and a linked
+    # package's own entry is its path.
+    if "node_modules/" not in name:
         continue
 
     # Ignore optional deps that didn't install (they have no resolved URL
@@ -74,7 +103,8 @@ for name, info in data.get("packages", {}).items():
         # the openclaw 0.6.0 release — npm had resolved a registry-ranged
         # dep to a workspace symlink because `npm install` was run from
         # the monorepo root.
-        bad.append(f"{name}: (link=true — workspace symlink)")
+        if not is_committed_here(name, resolved):
+            bad.append(f"{name}: (link=true — workspace symlink)")
     elif not resolved:
         # Empty resolved on a non-link entry shouldn't happen, but flag
         # it anyway rather than silently accepting it.

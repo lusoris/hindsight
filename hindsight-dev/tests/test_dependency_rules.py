@@ -33,7 +33,7 @@ def _unchecked_settings(config: dict) -> list[str]:
     """
     found = [f"extends: {preset}" for preset in config["extends"] if preset not in CHECKED_PRESETS]
     found += [key for key in config if key not in CHECKED_KEYS]
-    for number, rule in enumerate(config["packageRules"]):
+    for number, rule in enumerate(config.get("packageRules", [])):
         found += [
             f"packageRules[{number}].{key}"
             for key, value in rule.items()
@@ -110,29 +110,8 @@ def test_an_unchecked_setting_is_named(change: dict, named: str) -> None:
         "packageRules": [{"description": "Stay on 7.x.", "matchDepNames": ["tar"], "enabled": False}],
     }
     assert _unchecked_settings(config) == []
+    assert _unchecked_settings({"extends": config["extends"]}) == []
     assert _unchecked_settings(config | change) == [named]
-
-
-def test_tar_majors_are_disabled_where_tar_is_overridden() -> None:
-    """Each package that overrides tar for pacote is covered by one rule, and no other rule names tar."""
-    manifests = sorted((ROOT / "hindsight-integrations").glob("*/package.json"))
-    overriding = [
-        path.relative_to(ROOT).as_posix()
-        for path in manifests
-        if "tar" in json.loads(path.read_bytes()).get("overrides", {})
-    ]
-    assert overriding, "no package overrides tar any more: remove the renovate.json rule and this test"
-    rules = json.loads((ROOT / "renovate.json").read_bytes())["packageRules"]
-    tar_rules = [rule for rule in rules if "tar" in rule.get("matchPackageNames", [])]
-    assert [{key: value for key, value in rule.items() if key != "description"} for rule in tar_rules] == [
-        {
-            "matchManagers": ["npm"],
-            "matchFileNames": overriding,
-            "matchPackageNames": ["tar"],
-            "matchUpdateTypes": ["major"],
-            "enabled": False,
-        }
-    ]
 
 
 def test_no_job_writes_out_its_python_version() -> None:
