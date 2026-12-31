@@ -59,7 +59,7 @@ import {
 } from "@/components/ui/select";
 import { MemoryDetailModal } from "./memory-detail-modal";
 import { convertHindsightGraphData, GraphNode } from "./graph-data";
-import { Constellation } from "./constellation";
+import { Constellation } from "./localized-constellation";
 import { TagFilterInput } from "./tag-filter-input";
 import { ObservationScopeFilter, ObservationScope } from "./observation-scope-filter";
 import { ScatterChart, Plus, FileText } from "lucide-react";

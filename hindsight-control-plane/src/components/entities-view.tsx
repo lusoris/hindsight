@@ -23,7 +23,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { Constellation } from "./constellation";
+import { Constellation } from "./localized-constellation";
 import { convertHindsightGraphData, GraphNode } from "./graph-data";
 import { TimelineView } from "./data-view";
 import { MemoryDetailModal } from "./memory-detail-modal";

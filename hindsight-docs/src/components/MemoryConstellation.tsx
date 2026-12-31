@@ -1,8 +1,9 @@
 import React, {type ReactNode} from 'react';
 import BrowserOnly from '@docusaurus/BrowserOnly';
-import {Constellation} from './constellation/Constellation';
+import {ConstellationCanvas} from '../../../hindsight-control-plane/src/components/constellation';
+import messages from '../../../hindsight-control-plane/src/messages/en.json';
 import {buildMockBank} from './constellation/mock-bank';
-import type {GraphLink, GraphNode} from './constellation/graph-data';
+import type {GraphLink, GraphNode} from '../../../hindsight-control-plane/src/components/graph-data';
 
 /**
  * The control plane's memory constellation, running live on the docs site.
@@ -10,9 +11,7 @@ import type {GraphLink, GraphNode} from './constellation/graph-data';
  * The hero used to show a screenshot of this view. A picture cannot be
  * hovered, so the one claim the hero exists to make — that a bank is a graph
  * you can actually look at — had to be taken on faith. This is the same
- * component the control plane renders (src/components/constellation/
- * Constellation.tsx is a near-copy of hindsight-control-plane/src/components/
- * constellation.tsx; its docs-only changes are marked "Docs-only" there),
+ * component the control plane renders, imported from its source folder and
  * called the way the control plane's Memories view calls it — one flat
  * field, coloured by when each memory was mentioned, sized by how many facts
  * back it — over a synthetic bank rather than a real one.
@@ -52,9 +51,16 @@ const linkColor = (link: GraphLink) => {
   return '#0074d9';
 };
 
+// The control plane reads these through next-intl. The docs site has no i18n
+// runtime, so it takes the English section and fills the {placeholders} itself.
+const STRINGS: Record<string, string> = messages.constellation;
+const t = (key: string, values: Record<string, string | number> = {}): string =>
+  (STRINGS[key] ?? key).replace(/\{(\w+)\}/g, (_, name) => String(values[name] ?? ''));
+
 /** Matches the screenshot this replaced, so the hero keeps its proportions. */
 const HEIGHT = 420;
 
+/** The sample memory bank on the docs landing page, drawn by the control plane's constellation. */
 export default function MemoryConstellation(): ReactNode {
   return (
     /* The canvas has no text of its own, so the wrapper carries the name the
@@ -66,7 +72,10 @@ export default function MemoryConstellation(): ReactNode {
       aria-label={`A sample Hindsight memory bank drawn as a constellation: ${BANK.nodes.length} memories and ${BANK.links.length} semantic, temporal, entity and causal links between them, coloured by when each was mentioned.`}>
       <BrowserOnly fallback={<div style={{height: HEIGHT}} />}>
         {() => (
-          <Constellation
+          <ConstellationCanvas
+            t={t}
+            logoUrl="/img/logo.png"
+            minChromeWidth={760}
             data={BANK}
             height={HEIGHT}
             nodeColorFn={nodeColor}

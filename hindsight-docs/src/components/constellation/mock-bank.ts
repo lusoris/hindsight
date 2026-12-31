@@ -14,7 +14,7 @@
 // the same field on the server, after hydration, and in every screenshot, and a
 // docs figure that reshuffles on reload is a figure nobody can point at.
 
-import type { GraphData, GraphLink, GraphNode } from "./graph-data";
+import type { GraphData, GraphLink, GraphNode } from "../../../../hindsight-control-plane/src/components/graph-data";
 
 /** Seeded LCG (Numerical Recipes). Enough for placing dots. */
 function rng(seed: number) {

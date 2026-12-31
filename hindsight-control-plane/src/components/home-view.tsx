@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { useTranslations } from "next-intl";
 import { client, type KnowledgeNode } from "@/lib/api";
 import { bankRoute } from "@/lib/bank-url";
-import { Constellation } from "./constellation";
+import { Constellation } from "./localized-constellation";
 import type { GraphData, GraphNode, GraphLink } from "./graph-data";
 import { Button } from "@/components/ui/button";
 import { Network, FileText, Layers, FilePlus, ArrowRight } from "lucide-react";

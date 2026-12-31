@@ -5,6 +5,10 @@ on:
     branches: [main]
     paths:
       - 'hindsight-docs/**'
+      # The hero imports these from the control plane.
+      - 'hindsight-control-plane/src/components/constellation.tsx'
+      - 'hindsight-control-plane/src/components/graph-data.ts'
+      - 'hindsight-control-plane/src/messages/en.json'
       - '.github/workflows/deploy-docs.yml'
   workflow_dispatch:
 
