@@ -111,3 +111,17 @@ def test_checks_dependencies_below_a_linked_package(tmp_path: Path) -> None:
     assert result.returncode == 1
     assert nested in result.stdout
     assert "    node_modules/util" not in result.stdout
+
+
+def test_accepts_a_linked_package_in_a_folder_named_like_node_modules(tmp_path: Path) -> None:
+    """The package's own entry has no `resolved`; only a folder named exactly node_modules holds dependencies."""
+    target = "compat/my_node_modules/util"
+    packages: dict[str, dict[str, str | bool]] = {
+        target: {},
+        "node_modules/util": {"resolved": target, "link": True},
+    }
+    integration = _integration(tmp_path, packages)
+    _write_package(integration / target, "util")
+    subprocess.run(["git", "-C", tmp_path, "add", "-A"], check=True)
+    result = _check(tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr

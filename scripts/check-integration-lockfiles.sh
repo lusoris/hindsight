@@ -85,8 +85,9 @@ bad = []
 for name, info in data.get("packages", {}).items():
     # Only check actual node_modules entries, those below a linked package
     # (compat/x/node_modules/y) included. The root entry is "", and a linked
-    # package's own entry is its path.
-    if "node_modules/" not in name:
+    # package's own entry is its path, which may hold a folder whose name only
+    # ends in node_modules.
+    if "node_modules" not in name.split("/")[:-1]:
         continue
 
     # Ignore optional deps that didn't install (they have no resolved URL
