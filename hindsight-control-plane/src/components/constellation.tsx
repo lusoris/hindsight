@@ -2,8 +2,8 @@
 
 import { useRef, useEffect, useCallback, useMemo, useState } from "react";
 import type { CSSProperties } from "react";
-// Type only: the docs hero has no next-intl provider and passes its own translator.
-import type { useTranslations } from "next-intl";
+// Type only. From the library next-intl wraps: the docs site has use-intl but not next-intl.
+import type { useTranslations } from "use-intl";
 import { prepare, layout, prepareWithSegments, layoutWithLines } from "@chenglou/pretext";
 import type { GraphData, GraphNode, GraphLink } from "./graph-data";
 
@@ -212,9 +212,11 @@ function useIsDarkMode() {
   const [isDark, setIsDark] = useState(false);
 
   useEffect(() => {
-    // The control plane sets a "dark" class on <html>; the docs site (Docusaurus) sets data-theme.
     const root = document.documentElement;
-    const check = () => setIsDark(root.classList.contains("dark") || root.dataset.theme === "dark");
+    /** The control plane sets a "dark" class on <html>; the docs site (Docusaurus) sets data-theme. */
+    const check = () => {
+      setIsDark(root.classList.contains("dark") || root.dataset.theme === "dark");
+    };
     check();
     const obs = new MutationObserver(check);
     obs.observe(root, {
@@ -1407,12 +1409,12 @@ export function ConstellationCanvas({
 
   // Hindsight logo, fetched once and cached as a base64 data URL so the
   // exported SVG can inline it and stay self-contained when shared.
-  const logoDataUrlRef = useRef<string | null>(null);
+  const logoRef = useRef<{ url: string; dataUrl: string } | null>(null);
   useEffect(() => {
     let cancelled = false;
     loadDataUrl(logoUrl)
-      .then((url) => {
-        if (!cancelled) logoDataUrlRef.current = url;
+      .then((dataUrl) => {
+        if (!cancelled) logoRef.current = { url: logoUrl, dataUrl };
       })
       .catch(() => {});
     return () => {
@@ -1562,11 +1564,12 @@ export function ConstellationCanvas({
   );
 
   const handleExportSvg = useCallback(async () => {
-    let logo = logoDataUrlRef.current;
+    // A logo cached for another address is not reused.
+    let logo = logoRef.current?.url === logoUrl ? logoRef.current.dataUrl : null;
     if (!logo) {
       try {
         logo = await loadDataUrl(logoUrl);
-        logoDataUrlRef.current = logo;
+        logoRef.current = { url: logoUrl, dataUrl: logo };
       } catch {
         logo = null;
       }

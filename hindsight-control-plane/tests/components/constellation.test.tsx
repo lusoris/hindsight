@@ -38,6 +38,36 @@ function drawFrame(): string[] {
   return drawn;
 }
 
+/** A successful answer whose body is the given text. */
+function logoResponse(content: string): Response {
+  return { blob: async () => new Blob([content]) } as Response;
+}
+
+/** Click the SVG export and return the SVG text it offers for download. */
+async function shareImage(): Promise<string> {
+  let shared: Blob | undefined;
+  // jsdom has no object URLs.
+  vi.stubGlobal(
+    "URL",
+    class extends URL {
+      /** Keep the blob the component offers for download. */
+      static createObjectURL = (blob: Blob) => {
+        shared = blob;
+        return "blob:shared";
+      };
+      static revokeObjectURL = () => undefined;
+    }
+  );
+  vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
+  fireEvent.click(screen.getByTitle(t("exportSvgTitle")));
+  await waitFor(() => expect(shared).toBeDefined());
+  const reader = new FileReader();
+  return new Promise((done) => {
+    reader.onload = () => done(reader.result as string);
+    reader.readAsText(shared as Blob);
+  });
+}
+
 beforeEach(() => {
   drawn = [];
   frame = undefined;
@@ -114,42 +144,41 @@ describe("ConstellationCanvas", () => {
     expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toEqual(["/img/logo.png"]);
   });
 
+  it("loads the control plane's logo by default", () => {
+    render(<ConstellationCanvas data={DATA} t={t} />);
+    expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toEqual(["/logo.png"]);
+  });
+
   it("loads the logo again for the shared image when the first load failed", async () => {
     render(<ConstellationCanvas data={DATA} t={t} logoUrl="/img/logo.png" />);
-    let shared: Blob | undefined;
-    // jsdom has no object URLs.
-    vi.stubGlobal(
-      "URL",
-      class extends URL {
-        static createObjectURL = (blob: Blob) => {
-          shared = blob;
-          return "blob:shared";
-        };
-        static revokeObjectURL = () => undefined;
-      }
-    );
-    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
-    vi.mocked(fetch).mockResolvedValue({ blob: async () => new Blob(["logo"]) } as Response);
+    vi.mocked(fetch).mockResolvedValue(logoResponse("logo"));
 
-    fireEvent.click(screen.getByTitle(t("exportSvgTitle")));
-    await waitFor(() => expect(shared).toBeDefined());
+    expect(await shareImage()).toContain(btoa("logo"));
     expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toEqual([
       "/img/logo.png",
       "/img/logo.png",
     ]);
   });
 
+  it("does not share a logo that was loaded from an earlier address", async () => {
+    vi.mocked(fetch).mockResolvedValue(logoResponse("first"));
+    const { rerender } = render(<ConstellationCanvas data={DATA} t={t} logoUrl="/first.png" />);
+    await waitFor(async () => expect(await shareImage()).toContain(btoa("first")));
+
+    vi.mocked(fetch).mockRejectedValue(new Error("no network"));
+    rerender(<ConstellationCanvas data={DATA} t={t} logoUrl="/second.png" />);
+    expect(await shareImage()).not.toContain(btoa("first"));
+  });
+
   it.each(["constellation.tsx", "graph-data.ts"])(
     "%s imports nothing the docs build lacks",
     (name) => {
       const path = resolve(import.meta.dirname, "../../src/components", name);
+      // Type imports count too: the docs type check has to resolve them.
       const imports = [
-        ...readFileSync(path, "utf8")
-          // The build erases type imports.
-          .replace(/^import type .*$/gm, "")
-          .matchAll(/(?:from|import)\s*\(?\s*["']([^"']+)["']/g),
+        ...readFileSync(path, "utf8").matchAll(/(?:from|import|require)\s*\(?\s*["']([^"']+)["']/g),
       ];
-      const allowed = ["react", "@chenglou/pretext"];
+      const allowed = ["react", "@chenglou/pretext", "use-intl", "./graph-data"];
       expect(
         imports.map((match) => match[1]).filter((source) => !allowed.includes(source))
       ).toEqual([]);
