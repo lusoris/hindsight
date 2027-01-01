@@ -25,10 +25,10 @@ dependencies = [
     # from psycopg2 to psycopg (v3), which we don't ship — a bare install would
     # fail migrations with "No module named 'psycopg'". Pin to the tested 2.0
     # line (which keeps psycopg2 the default driver) until psycopg3 is adopted.
-    "sqlalchemy>=2.0.44,<2.1",
+    "sqlalchemy>=2.1.10,<2.2",
     "alembic>=1.17.1",
     "pgvector>=0.4.1",
-    "greenlet>=3.2.4,<3.4.0", # 3.4.0 lacks arm64 wheels for manylinux_2_41
+    "greenlet>=3.5.6,<3.6.0", # 3.4.0 lacks arm64 wheels for manylinux_2_41
     "psycopg2-binary>=2.9.11",
     # Tokenizer for all token counting and chunking. Replaces tiktoken: same ids,
     # several times faster, a count-only API that allocates no id list, and the
@@ -225,7 +225,7 @@ dev = [
     "ruff>=0.8.0",
     # PINNED, not floated: ty is pre-1.0 and what it reports changes between releases -- an
     # unpinned upgrade turns a clean tree red without a code change.
-    "ty==0.0.84",
+    "ty==0.0.115",
     "testcontainers>=4.0.0",
 ]
 
