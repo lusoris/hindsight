@@ -4,9 +4,10 @@
 # dependencies from a public npm registry — not from a monorepo workspace
 # symlink, a `file:` URL, or a relative path.
 #
-# One link is accepted, by name: the stand-in for @opencode/util that git holds in
-# coding-agents/compat/opencode-util. `npm ci` finds it in every checkout, the
-# release runner included, and only development uses it. Every other link fails.
+# One link is accepted, by name: the stand-in for @opencode/util in
+# coding-agents/compat/opencode-util. Git must hold exactly its listed files, so
+# `npm ci` finds them in every checkout, the release runner included, and only
+# development may use it. Every other link fails.
 #
 # Why this matters: integrations are published by `.github/workflows/
 # release-integration.yml`, which runs `npm ci && npm run build` inside the
@@ -52,26 +53,39 @@ for lockfile in "${lockfiles[@]}"; do
   integration="$(basename "$(dirname "$lockfile")")"
 
   violations="$(python3 - "$lockfile" <<'PY'
-import json, sys
+import json, posixpath, subprocess, sys
 
 path = sys.argv[1]
 
-# Lockfile, entry and target of each link that may stay. A new one needs a review:
-# a release checkout must hold all its files, and no user may need the package,
-# because a published package does not carry the folder.
+# Lockfile, entry and target of each link that may stay, and the files of its
+# package. A new one needs a review: no user may need the package, because a
+# published package does not carry the folder.
 ACCEPTED_LINKS = {
     (
         "hindsight-integrations/coding-agents/package-lock.json",
         "node_modules/@opencode/util",
         "compat/opencode-util",
-    ),
+    ): {"index.js", "package.json"},
 }
 
 
+def committed_files(folder):
+    """Mode of each file that git holds below `folder`, by its path in there."""
+    command = ["git", "--literal-pathspecs", "ls-files", "--stage", "-z", "--", folder]
+    listing = subprocess.run(command, capture_output=True, check=True, text=True).stdout
+    entries = (entry.split("\t", 1) for entry in listing.split("\0") if entry)
+    return {posixpath.relpath(file, folder): meta.split()[0] for meta, file in entries}
+
+
 def is_accepted(name, target):
-    """Whether a link is a listed one that only development uses."""
+    """Whether a link is a listed one that a checkout can serve and only development uses."""
+    files = ACCEPTED_LINKS.get((path, name, target))
     # npm marks a package `dev` when no runtime dependency leads to it.
-    return (path, name, target) in ACCEPTED_LINKS and data["packages"].get(target, {}).get("dev") is True
+    if files is None or data["packages"].get(target, {}).get("dev") is not True:
+        return False
+    # A checkout holds what git holds. Mode 100644 is a regular file; a symlink
+    # (120000) could lead to a file that git does not hold.
+    return committed_files(posixpath.join(posixpath.dirname(path), target)) == dict.fromkeys(files, "100644")
 
 
 with open(path) as f:

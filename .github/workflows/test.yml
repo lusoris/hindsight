@@ -276,6 +276,8 @@ jobs:
           integrations-lockfiles:
             - 'hindsight-integrations/*/package-lock.json'
             - 'hindsight-integrations/*/package.json'
+            # The accepted link of the check leads to the files in here.
+            - 'hindsight-integrations/*/compat/**'
             - 'scripts/check-integration-lockfiles.sh'
           integrations-openai-agents:
             - 'hindsight-integrations/openai-agents/**'
