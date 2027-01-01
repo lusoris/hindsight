@@ -61,9 +61,8 @@ def test_accepts_the_listed_link(tmp_path: Path) -> None:
         (_link(name="node_modules/util"), "coding-agents"),
         (_link(target="compat/other"), "coding-agents"),
         (_link(target="../../hindsight-clients/typescript"), "coding-agents"),
-        (_link(dev=False), "coding-agents"),
     ],
-    ids=["other-integration", "other-name", "other-folder", "outside", "runtime-dependency"],
+    ids=["other-integration", "other-name", "other-folder", "outside"],
 )
 def test_refuses_every_other_link(tmp_path: Path, packages: Packages, integration: str) -> None:
     """Such a link can lead to files that a release checkout or a user lacks."""
@@ -75,41 +74,60 @@ def test_refuses_every_other_link(tmp_path: Path, packages: Packages, integratio
     assert "(link=true" in result.stdout
 
 
-@pytest.mark.parametrize(
-    "files",
-    [(), ("package.json",), ("index.js",), (*FILES, "extra.js")],
-    ids=["no-folder", "no-code", "no-manifest", "unlisted-file"],
-)
-def test_refuses_a_package_with_other_files_than_listed(tmp_path: Path, files: tuple[str, ...]) -> None:
-    """npm ci would link a folder that lacks a file, or one that nobody reviewed."""
-    _write(_repository(tmp_path, _link()) / TARGET, files)
+def test_refuses_a_listed_link_that_a_runtime_dependency_needs(tmp_path: Path) -> None:
+    """A published package does not carry the folder, so its users would lack it."""
+    _write(_repository(tmp_path, _link(dev=False)) / TARGET, FILES)
     result = _check(tmp_path)
     assert result.returncode == 1
-    assert f"{NAME}: (link=true" in result.stdout
+    assert f"{NAME}: (accepted link to {TARGET}, but a runtime dependency" in result.stdout
+
+
+def _assert_names_wrong_files(result: subprocess.CompletedProcess[str], wrong: str) -> None:
+    """The report must name the folder and the files, as a new install does not repair them."""
+    assert result.returncode == 1
+    assert f"{NAME}: (accepted link to hindsight-integrations/coding-agents/{TARGET}, but git" in result.stdout
+    assert f"wrong: {wrong})" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("files", "wrong"),
+    [
+        ((), "index.js, package.json"),
+        (("package.json",), "index.js"),
+        (("index.js",), "package.json"),
+        ((*FILES, "extra.js"), "extra.js"),
+    ],
+    ids=["no-folder", "no-code", "no-manifest", "unlisted-file"],
+)
+def test_refuses_a_package_with_other_files_than_listed(tmp_path: Path, files: tuple[str, ...], wrong: str) -> None:
+    """npm ci would link a folder that lacks a file, or one that nobody reviewed."""
+    _write(_repository(tmp_path, _link()) / TARGET, files)
+    _assert_names_wrong_files(_check(tmp_path), wrong)
 
 
 def test_refuses_files_that_git_does_not_hold(tmp_path: Path) -> None:
     """Files on this machine alone are missing in a release checkout."""
     _write(_repository(tmp_path, _link()) / TARGET, FILES)
     (tmp_path / ".gitignore").write_text("compat/\n")
-    result = _check(tmp_path)
-    assert result.returncode == 1
-    assert f"{NAME}: (link=true" in result.stdout
+    _assert_names_wrong_files(_check(tmp_path), "index.js, package.json")
 
 
-@pytest.mark.parametrize("linked", ["index.js", ""], ids=["file", "folder"])
-def test_refuses_a_symlink(tmp_path: Path, linked: str) -> None:
-    """A symlink can lead to files outside the integration."""
+def test_refuses_a_symlinked_file(tmp_path: Path) -> None:
+    """A symlink can lead to a file outside the integration."""
     package = _repository(tmp_path, _link()) / TARGET
+    _write(package, ("package.json",))
     _write(tmp_path / "elsewhere", FILES)
-    if linked:
-        _write(package, ("package.json",))
-    else:
-        _write(package.parent, ())
-    (package / linked).symlink_to(tmp_path / "elsewhere" / linked)
-    result = _check(tmp_path)
-    assert result.returncode == 1
-    assert f"{NAME}: (link=true" in result.stdout
+    (package / "index.js").symlink_to(tmp_path / "elsewhere" / "index.js")
+    _assert_names_wrong_files(_check(tmp_path), "index.js")
+
+
+def test_refuses_a_symlinked_folder(tmp_path: Path) -> None:
+    """Git holds the symlink, not the files behind it."""
+    package = _repository(tmp_path, _link()) / TARGET
+    _write(package.parent, ())
+    _write(tmp_path / "elsewhere", FILES)
+    package.symlink_to(tmp_path / "elsewhere")
+    _assert_names_wrong_files(_check(tmp_path), "., index.js, package.json")
 
 
 def test_checks_dependencies_below_a_linked_package(tmp_path: Path) -> None:

@@ -77,15 +77,23 @@ def committed_files(folder):
     return {posixpath.relpath(file, folder): meta.split()[0] for meta, file in entries}
 
 
-def is_accepted(name, target):
-    """Whether a link is a listed one that a checkout can serve and only development uses."""
+def refusal(name, target):
+    """Why a link may not stay, or None for a listed one that every checkout can serve."""
     files = ACCEPTED_LINKS.get((path, name, target))
+    if files is None:
+        return "link=true — workspace symlink"
     # npm marks a package `dev` when no runtime dependency leads to it.
-    if files is None or data["packages"].get(target, {}).get("dev") is not True:
-        return False
+    if data["packages"].get(target, {}).get("dev") is not True:
+        return f"accepted link to {target}, but a runtime dependency needs it; only development may use it"
     # A checkout holds what git holds. Mode 100644 is a regular file; a symlink
     # (120000) could lead to a file that git does not hold.
-    return committed_files(posixpath.join(posixpath.dirname(path), target)) == dict.fromkeys(files, "100644")
+    folder = posixpath.join(posixpath.dirname(path), target)
+    held = committed_files(folder)
+    wanted = dict.fromkeys(files, "100644")
+    if held == wanted:
+        return None
+    wrong = sorted(file for file in held.keys() | wanted.keys() if held.get(file) != wanted.get(file))
+    return f"accepted link to {folder}, but git must hold exactly its listed files, as regular files; wrong: {', '.join(wrong)}"
 
 
 with open(path) as f:
@@ -114,8 +122,9 @@ for name, info in data.get("packages", {}).items():
         # the openclaw 0.6.0 release — npm had resolved a registry-ranged
         # dep to a workspace symlink because `npm install` was run from
         # the monorepo root.
-        if not is_accepted(name, resolved):
-            bad.append(f"{name}: (link=true — workspace symlink)")
+        reason = refusal(name, resolved)
+        if reason:
+            bad.append(f"{name}: ({reason})")
     elif not resolved:
         # Empty resolved on a non-link entry shouldn't happen, but flag
         # it anyway rather than silently accepting it.
@@ -147,6 +156,10 @@ How to fix a flagged lockfile: from inside the integration directory,
 Do not run `npm install` from the monorepo root for these integrations
 — it silently resolves `@vectorize-io/...` names to the workspace copy
 even when the package.json declares a registry version range.
+
+A new install does not repair an "accepted link": restore the files named
+above and `git add` them, or make the package a development dependency
+again. ACCEPTED_LINKS in this script lists the files.
 EOF
   exit 1
 fi
