@@ -6,6 +6,6 @@
   "type": "module",
   "exports": "./index.js",
   "dependencies": {
-    "html-minifier": "5.8.4"
+    "html-minifier": "5.8.8"
   }
 }
