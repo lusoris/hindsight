@@ -2,7 +2,8 @@
 
 import { useRef, useEffect, useCallback, useMemo, useState } from "react";
 import type { CSSProperties } from "react";
-import { useTranslations } from "next-intl";
+// Type only. From the library next-intl wraps: the docs site has use-intl but not next-intl.
+import type { useTranslations } from "use-intl";
 import { prepare, layout, prepareWithSegments, layoutWithLines } from "@chenglou/pretext";
 import type { GraphData, GraphNode, GraphLink } from "./graph-data";
 
@@ -96,6 +97,25 @@ export interface ConstellationProps {
   nodeGroupsFn?: (node: GraphNode) => string[];
   groupColorFn?: (key: string) => string;
   groupLabelFn?: (key: string) => string;
+  /**
+   * Looks up a string of the "constellation" message section. Must keep its
+   * identity between renders: the draw loop restarts when it changes.
+   */
+  t: ReturnType<typeof useTranslations<"constellation">>;
+  /** Logo drawn into the exported SVG (default: "/logo.png"). */
+  logoUrl?: string;
+  /**
+   * Show the Fullscreen toggle (default true). The docs hero turns it off: its
+   * band is its own stacking context, so the fixed overlay would render behind
+   * the navbar and sidebar.
+   */
+  allowFullscreen?: boolean;
+  /**
+   * Canvas width below which the stats and instructions lines are not drawn
+   * (default 0: always drawn). They sit at a fixed inset, so on a narrow canvas
+   * they run into the legend and the toolbar.
+   */
+  minChromeWidth?: number;
 }
 
 // ============================================================================
@@ -192,12 +212,16 @@ function useIsDarkMode() {
   const [isDark, setIsDark] = useState(false);
 
   useEffect(() => {
-    const check = () => setIsDark(document.documentElement.classList.contains("dark"));
+    const root = document.documentElement;
+    /** The control plane sets a "dark" class on <html>; the docs site (Docusaurus) sets data-theme. */
+    const check = () => {
+      setIsDark(root.classList.contains("dark") || root.dataset.theme === "dark");
+    };
     check();
     const obs = new MutationObserver(check);
-    obs.observe(document.documentElement, {
+    obs.observe(root, {
       attributes: true,
-      attributeFilter: ["class"],
+      attributeFilter: ["class", "data-theme"],
     });
     return () => obs.disconnect();
   }, []);
@@ -243,7 +267,12 @@ function toolbarBtnStyle(isDark: boolean): CSSProperties {
 // Component
 // ============================================================================
 
-export function Constellation({
+/**
+ * The constellation without a translation runtime, so the docs site can render it
+ * too. It must not import next-intl or use the "@/" alias. In the control plane use
+ * Constellation from ./localized-constellation.
+ */
+export function ConstellationCanvas({
   data,
   height = 700,
   onNodeClick,
@@ -261,8 +290,11 @@ export function Constellation({
   nodeGroupsFn,
   groupColorFn,
   groupLabelFn,
+  t,
+  logoUrl = "/logo.png",
+  allowFullscreen = true,
+  minChromeWidth = 0,
 }: ConstellationProps) {
-  const t = useTranslations("constellation");
   const wrapperRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const tooltipRef = useRef<HTMLDivElement>(null);
@@ -921,20 +953,23 @@ export function Constellation({
     }
 
     // HUD
-    ctx.font = MONO;
-    ctx.fillStyle = isDark ? "#71717a" : "#71717a";
-    ctx.textAlign = "left";
-    ctx.fillText(
-      t("hudStats", {
-        memories: preparedNodes.length,
-        visible: visibleCount,
-        labels: labelsShown,
-        links: linksDrawn,
-        zoom: zoom.toFixed(2),
-      }),
-      12,
-      H - 12
-    );
+    const roomForChrome = W >= minChromeWidth;
+    if (roomForChrome) {
+      ctx.font = MONO;
+      ctx.fillStyle = isDark ? "#71717a" : "#71717a";
+      ctx.textAlign = "left";
+      ctx.fillText(
+        t("hudStats", {
+          memories: preparedNodes.length,
+          visible: visibleCount,
+          labels: labelsShown,
+          links: linksDrawn,
+          zoom: zoom.toFixed(2),
+        }),
+        12,
+        H - 12
+      );
+    }
 
     // Legend — link types
     ctx.textAlign = "right";
@@ -1014,15 +1049,17 @@ export function Constellation({
     }
 
     // Instructions
-    ctx.textAlign = "left";
-    ctx.font = MONO;
-    ctx.fillStyle = isDark ? "#52525b" : "#a1a1aa";
-    ctx.fillText(t("instructions"), 12, 16);
+    if (roomForChrome) {
+      ctx.textAlign = "left";
+      ctx.font = MONO;
+      ctx.fillStyle = isDark ? "#52525b" : "#a1a1aa";
+      ctx.fillText(t("instructions"), 12, 16);
+    }
 
     ctx.restore();
 
     animRef.current = requestAnimationFrame(animate);
-  }, [isDark, preparedNodes, linksWithIndices, linksByNode, clusters, t]);
+  }, [isDark, preparedNodes, linksWithIndices, linksByNode, clusters, t, minChromeWidth]);
 
   // ----- Label drawing helper -----
   function drawLabel(
@@ -1372,18 +1409,18 @@ export function Constellation({
 
   // Hindsight logo, fetched once and cached as a base64 data URL so the
   // exported SVG can inline it and stay self-contained when shared.
-  const logoDataUrlRef = useRef<string | null>(null);
+  const logoRef = useRef<{ url: string; dataUrl: string } | null>(null);
   useEffect(() => {
     let cancelled = false;
-    loadDataUrl("/logo.png")
-      .then((url) => {
-        if (!cancelled) logoDataUrlRef.current = url;
+    loadDataUrl(logoUrl)
+      .then((dataUrl) => {
+        if (!cancelled) logoRef.current = { url: logoUrl, dataUrl };
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [logoUrl]);
 
   // ----- SVG export (shareable, branded poster of the whole graph) -----
   // Independent of the live camera: fits every node into a fixed high-res
@@ -1527,11 +1564,12 @@ export function Constellation({
   );
 
   const handleExportSvg = useCallback(async () => {
-    let logo = logoDataUrlRef.current;
+    // A logo cached for another address is not reused.
+    let logo = logoRef.current?.url === logoUrl ? logoRef.current.dataUrl : null;
     if (!logo) {
       try {
-        logo = await loadDataUrl("/logo.png");
-        logoDataUrlRef.current = logo;
+        logo = await loadDataUrl(logoUrl);
+        logoRef.current = { url: logoUrl, dataUrl: logo };
       } catch {
         logo = null;
       }
@@ -1546,7 +1584,7 @@ export function Constellation({
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
-  }, [buildSvgString]);
+  }, [buildSvgString, logoUrl]);
 
   return (
     <div
@@ -1648,52 +1686,54 @@ export function Constellation({
         </button>
 
         {/* Fullscreen toggle */}
-        <button
-          onClick={toggleFullscreen}
-          style={toolbarBtnStyle(isDark)}
-          onMouseEnter={(e) => {
-            (e.currentTarget as HTMLButtonElement).style.opacity = "1";
-          }}
-          onMouseLeave={(e) => {
-            (e.currentTarget as HTMLButtonElement).style.opacity = "0.7";
-          }}
-          title={isFullscreen ? t("exitFullscreenTitle") : t("enterFullscreenTitle")}
-        >
-          {isFullscreen ? (
-            <svg
-              width="14"
-              height="14"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            >
-              <polyline points="4 14 10 14 10 20" />
-              <polyline points="20 10 14 10 14 4" />
-              <line x1="14" y1="10" x2="21" y2="3" />
-              <line x1="3" y1="21" x2="10" y2="14" />
-            </svg>
-          ) : (
-            <svg
-              width="14"
-              height="14"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            >
-              <polyline points="15 3 21 3 21 9" />
-              <polyline points="9 21 3 21 3 15" />
-              <line x1="21" y1="3" x2="14" y2="10" />
-              <line x1="3" y1="21" x2="10" y2="14" />
-            </svg>
-          )}
-          {isFullscreen ? t("exitFullscreenLabel") : t("enterFullscreenLabel")}
-        </button>
+        {allowFullscreen && (
+          <button
+            onClick={toggleFullscreen}
+            style={toolbarBtnStyle(isDark)}
+            onMouseEnter={(e) => {
+              (e.currentTarget as HTMLButtonElement).style.opacity = "1";
+            }}
+            onMouseLeave={(e) => {
+              (e.currentTarget as HTMLButtonElement).style.opacity = "0.7";
+            }}
+            title={isFullscreen ? t("exitFullscreenTitle") : t("enterFullscreenTitle")}
+          >
+            {isFullscreen ? (
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <polyline points="4 14 10 14 10 20" />
+                <polyline points="20 10 14 10 14 4" />
+                <line x1="14" y1="10" x2="21" y2="3" />
+                <line x1="3" y1="21" x2="10" y2="14" />
+              </svg>
+            ) : (
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <polyline points="15 3 21 3 21 9" />
+                <polyline points="9 21 3 21 3 15" />
+                <line x1="21" y1="3" x2="14" y2="10" />
+                <line x1="3" y1="21" x2="10" y2="14" />
+              </svg>
+            )}
+            {isFullscreen ? t("exitFullscreenLabel") : t("enterFullscreenLabel")}
+          </button>
+        )}
       </div>
 
       {/* Tooltip */}
