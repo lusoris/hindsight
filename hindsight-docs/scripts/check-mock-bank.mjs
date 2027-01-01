@@ -5,8 +5,9 @@
 // rules the real `GET /graph` guarantees, so the figure stays one a real bank
 // could have produced.
 //
-// CI runs Node 20 (no TypeScript stripping), so the module is transpiled here
-// with the TypeScript compiler the docs package already depends on.
+// The docs support Node from 22.13, where TypeScript stripping is still behind a
+// flag, so the module is transpiled here with the TypeScript compiler the docs
+// package already depends on.
 import {readFileSync} from 'node:fs';
 import ts from 'typescript';
 

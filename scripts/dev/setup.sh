@@ -52,6 +52,8 @@ SUMMARY=()
 
 # Minimum Node major version the workspaces expect (CI builds on 20/22).
 NODE_MIN_MAJOR=20
+# Node major version installed when none is present or it is too old; the docs build needs 22.
+NODE_INSTALL_MAJOR=22
 
 # ---------------------------------------------------------------------------
 # Toolchains
@@ -79,6 +81,7 @@ ensure_uv() {
 
 node_major() { node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0; }
 
+# Install or upgrade Node.js and npm when node is missing or older than NODE_MIN_MAJOR.
 ensure_node() {
     step "Node.js + npm"
     if have node && [ "$(node_major)" -ge "$NODE_MIN_MAJOR" ]; then
@@ -96,10 +99,19 @@ ensure_node() {
         info "installing via Homebrew..."
         brew install node
     elif have apt-get; then
-        info "installing via apt (NodeSource ${NODE_MIN_MAJOR}.x)..."
+        info "installing via apt (NodeSource ${NODE_INSTALL_MAJOR}.x)..."
         local SUDO=""
         [ "$(id -u)" -ne 0 ] && have sudo && SUDO="sudo"
-        curl -fsSL "https://deb.nodesource.com/setup_${NODE_MIN_MAJOR}.x" | $SUDO bash -
+        # Download first: piped into bash, a transfer that breaks off would run half a script as root.
+        local setup_script
+        setup_script="$(mktemp)"
+        if ! { curl -fsSL -o "$setup_script" "https://deb.nodesource.com/setup_${NODE_INSTALL_MAJOR}.x" &&
+            $SUDO bash "$setup_script"; }; then
+            rm -f "$setup_script"
+            warn "the NodeSource setup failed" >&2
+            exit 1
+        fi
+        rm -f "$setup_script"
         $SUDO apt-get install -y nodejs
     else
         info "installing via nvm..."
@@ -109,8 +121,8 @@ ensure_node() {
         fi
         # shellcheck disable=SC1091
         . "$NVM_DIR/nvm.sh"
-        nvm install "$NODE_MIN_MAJOR"
-        nvm alias default "$NODE_MIN_MAJOR"
+        nvm install "$NODE_INSTALL_MAJOR"
+        nvm alias default "$NODE_INSTALL_MAJOR"
     fi
 
     have node || { warn "node not on PATH after install — open a new shell and re-run"; exit 1; }
@@ -118,11 +130,11 @@ ensure_node() {
     SUMMARY+=("node: installed ($(node --version))")
 }
 
-# The docs build loads an ES module with require(), which Node does by default from 20.19 and from 22.12. Ask node
-# itself, and stop before the long steps. Upgrading is left to the user: the installer above may not own this node.
+# html-minifier, which the docs build loads, supports Node from 22.13. Stop before the long steps. Upgrading is left
+# to the user: the installer above may not own this node.
 check_docs_node() {
-    node -e 'process.exit(process.features.require_module ? 0 : 1)' && return
-    warn "--with-docs needs Node 20.19+ or 22.12+, found $(node --version) at $(command -v node) — upgrade it or drop --with-docs"
+    node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major > 22 || (major === 22 && minor >= 13) ? 0 : 1)' && return
+    warn "--with-docs needs Node 22.13+, found $(node --version) at $(command -v node) — upgrade it or drop --with-docs"
     exit 1
 }
 
