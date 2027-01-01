@@ -44,7 +44,7 @@
     "@oclif/core": {
       "minimatch": ">=11.0.25 <12.0.0",
       "filelist": {
-        "minimatch": "^5.1.9"
+        "minimatch": "^11.0.0"
       }
     },
     "@yeoman/conflicter": {
