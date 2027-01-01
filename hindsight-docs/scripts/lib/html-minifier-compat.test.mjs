@@ -15,7 +15,17 @@ test("both callers load the compatibility package", () => {
   assert.match(compatRequire("./package.json").description, /html-minifier/);
 });
 
-test("Docusaurus minifies a page and keeps what React needs to hydrate", async () => {
+/** Collects what the minifier reports, such as an option it does not know. */
+function collectReports(t) {
+  const reports = [];
+  for (const method of ["log", "info", "warn", "error"]) {
+    t.mock.method(console, method, (...parts) => reports.push(parts.join(" ")));
+  }
+  return reports;
+}
+
+test("Docusaurus minifies a page and keeps what React needs to hydrate", async (t) => {
+  const reports = collectReports(t);
   const { getHtmlMinifier } = bundlerRequire("./minifyHtml");
   const minifier = await getHtmlMinifier({ type: "terser" });
   const page =
@@ -27,9 +37,11 @@ test("Docusaurus minifies a page and keeps what React needs to hydrate", async (
   assert.ok(!code.includes("text/javascript") && !code.includes("// note"), code);
   assert.match(code, /<p class="?"? ?id="?b"?>a<!-- -->b/);
   assert.match(code, /<input type="?text"?/);
+  assert.deepEqual(reports, []);
 });
 
-test("html-webpack-plugin minifies a page with its default options", async () => {
+test("html-webpack-plugin minifies a page with its default options", async (t) => {
+  const reports = collectReports(t);
   const HtmlWebpackPlugin = coreRequire("html-webpack-plugin");
   const plugin = new HtmlWebpackPlugin();
   // The plugin sets `options` when webpack starts; the minify step reads only these.
@@ -42,4 +54,12 @@ test("html-webpack-plugin minifies a page with its default options", async () =>
     html,
     '<!doctype html><html><head></head><body><script src="a.js"></script><br/></body></html>'
   );
+  assert.deepEqual(reports, []);
+});
+
+test("sortClassName sorts class names by frequency", async () => {
+  const { minify } = require("html-minifier-terser");
+  const page = '<p class="a b"></p><p class="b"></p><p class="b"></p>';
+  assert.match(await minify(page, { sortClassName: true }), /class="b a"/);
+  assert.match(await minify(page), /class="a b"/);
 });
