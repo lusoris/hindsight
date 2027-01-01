@@ -4,6 +4,11 @@
 # dependencies from a public npm registry — not from a monorepo workspace
 # symlink, a `file:` URL, or a relative path.
 #
+# One link is accepted, by name: the stand-in for @opencode/util in
+# coding-agents/compat/opencode-util. Git must hold exactly its listed files, so
+# `npm ci` finds them in every checkout, the release runner included, and only
+# development may use it. Every other link fails.
+#
 # Why this matters: integrations are published by `.github/workflows/
 # release-integration.yml`, which runs `npm ci && npm run build` inside the
 # integration directory. If the lockfile points at a workspace path whose
@@ -48,16 +53,59 @@ for lockfile in "${lockfiles[@]}"; do
   integration="$(basename "$(dirname "$lockfile")")"
 
   violations="$(python3 - "$lockfile" <<'PY'
-import json, sys
+import json, posixpath, subprocess, sys
 
 path = sys.argv[1]
+
+# Lockfile, entry and target of each link that may stay, and the files of its
+# package. A new one needs a review: no user may need the package, because a
+# published package does not carry the folder.
+ACCEPTED_LINKS = {
+    (
+        "hindsight-integrations/coding-agents/package-lock.json",
+        "node_modules/@opencode/util",
+        "compat/opencode-util",
+    ): {"index.js", "package.json"},
+}
+
+
+def committed_files(folder):
+    """Mode of each file that git holds below `folder`, by its path in there."""
+    command = ["git", "--literal-pathspecs", "ls-files", "--stage", "-z", "--", folder]
+    listing = subprocess.run(command, capture_output=True, check=True, text=True).stdout
+    entries = (entry.split("\t", 1) for entry in listing.split("\0") if entry)
+    return {posixpath.relpath(file, folder): meta.split()[0] for meta, file in entries}
+
+
+def refusal(name, target):
+    """Why a link may not stay, or None for a listed one that every checkout can serve."""
+    files = ACCEPTED_LINKS.get((path, name, target))
+    if files is None:
+        return "link=true — workspace symlink"
+    # npm marks a package `dev` when no runtime dependency leads to it.
+    if data["packages"].get(target, {}).get("dev") is not True:
+        return f"accepted link to {target}, but a runtime dependency needs it; only development may use it"
+    # A checkout holds what git holds. Mode 100644 is a regular file; a symlink
+    # (120000) could lead to a file that git does not hold.
+    folder = posixpath.join(posixpath.dirname(path), target)
+    held = committed_files(folder)
+    wanted = dict.fromkeys(files, "100644")
+    if held == wanted:
+        return None
+    wrong = sorted(file for file in held.keys() | wanted.keys() if held.get(file) != wanted.get(file))
+    return f"accepted link to {folder}, but git must hold exactly its listed files, as regular files; wrong: {', '.join(wrong)}"
+
+
 with open(path) as f:
     data = json.load(f)
 
 bad = []
 for name, info in data.get("packages", {}).items():
-    # Only check actual node_modules entries. The root entry is "".
-    if not name.startswith("node_modules/"):
+    # Only check actual node_modules entries, those below a linked package
+    # (compat/x/node_modules/y) included. The root entry is "", and a linked
+    # package's own entry is its path, which may hold a folder whose name only
+    # ends in node_modules.
+    if "node_modules" not in name.split("/")[:-1]:
         continue
 
     # Ignore optional deps that didn't install (they have no resolved URL
@@ -74,7 +122,9 @@ for name, info in data.get("packages", {}).items():
         # the openclaw 0.6.0 release — npm had resolved a registry-ranged
         # dep to a workspace symlink because `npm install` was run from
         # the monorepo root.
-        bad.append(f"{name}: (link=true — workspace symlink)")
+        reason = refusal(name, resolved)
+        if reason:
+            bad.append(f"{name}: ({reason})")
     elif not resolved:
         # Empty resolved on a non-link entry shouldn't happen, but flag
         # it anyway rather than silently accepting it.
@@ -106,6 +156,10 @@ How to fix a flagged lockfile: from inside the integration directory,
 Do not run `npm install` from the monorepo root for these integrations
 — it silently resolves `@vectorize-io/...` names to the workspace copy
 even when the package.json declares a registry version range.
+
+A new install does not repair an "accepted link": restore the files named
+above and `git add` them, or make the package a development dependency
+again. ACCEPTED_LINKS in this script lists the files.
 EOF
   exit 1
 fi

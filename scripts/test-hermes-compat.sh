@@ -26,7 +26,11 @@
 # this repo. We rewrite it in the Hermes checkout to point at a git snapshot of
 # this working tree's plugin (file:// — the catalog normally accepts https only,
 # so that check is relaxed too), and commit it before installing so `hermes
-# update` keeps it. Everything else is unmodified Hermes.
+# update` keeps it. Hermes also compares its checkout with the published catalog
+# and takes the newer pin. It decides by the commit the published catalog was
+# built from, which the restarted history below does not contain, so the
+# `hindsight` entry of the checkout is made to win. Everything else is
+# unmodified Hermes.
 #
 # What this does NOT test: this checkout's hindsight-api / -embed / -client. The
 # plugin declares `hindsight-client` and `hindsight-embed` from PyPI (with upper
@@ -186,6 +190,10 @@ patch("plugin-catalog/hindsight.yaml", r"(?m)^repo: .*$", f"repo: {repo}")
 patch("plugin-catalog/hindsight.yaml", r"(?m)^sha: .*$", f"sha: {sha}")
 patch("hermes_cli/plugin_catalog.py", r'not repo\.startswith\("https://"\)',
       'not repo.startswith(("https://", "file://"))')
+patch("hermes_cli/plugin_catalog.py",
+      r"(?m)^    if tree\.sha == live\.sha:\n        return False\n",
+      '    if tree.sha == live.sha:\n        return False\n'
+      '    if tree.name == "hindsight":\n        return True\n')
 PYPATCH
 "${GIT[@]}" -C "$HERMES_SRC" commit -q --no-verify -am "ci: point the hindsight catalog entry at the plugin under test"
 echo "✓ catalog entry 'hindsight' -> plugin snapshot ${PLUGIN_SHA:0:12}"
