@@ -2,6 +2,8 @@
 
 import { useRef, useEffect, useCallback, useMemo, useState } from "react";
 import type { CSSProperties } from "react";
+// Type only: the docs hero has no next-intl provider and passes its own translator.
+import type { useTranslations } from "next-intl";
 import { prepare, layout, prepareWithSegments, layoutWithLines } from "@chenglou/pretext";
 import type { GraphData, GraphNode, GraphLink } from "./graph-data";
 
@@ -99,7 +101,7 @@ export interface ConstellationProps {
    * Looks up a string of the "constellation" message section. Must keep its
    * identity between renders: the draw loop restarts when it changes.
    */
-  t: (key: string, values?: Record<string, string | number>) => string;
+  t: ReturnType<typeof useTranslations<"constellation">>;
   /** Logo drawn into the exported SVG (default: "/logo.png"). */
   logoUrl?: string;
   /**

@@ -1,5 +1,6 @@
 import React, {type ReactNode} from 'react';
 import BrowserOnly from '@docusaurus/BrowserOnly';
+import {createTranslator} from 'use-intl/core';
 import {ConstellationCanvas} from '../../../hindsight-control-plane/src/components/constellation';
 import messages from '../../../hindsight-control-plane/src/messages/en.json';
 import {buildMockBank} from './constellation/mock-bank';
@@ -51,11 +52,13 @@ const linkColor = (link: GraphLink) => {
   return '#0074d9';
 };
 
-// The control plane reads these through next-intl. The docs site has no i18n
-// runtime, so it takes the English section and fills the {placeholders} itself.
-const STRINGS: Record<string, string> = messages.constellation;
-const t = (key: string, values: Record<string, string | number> = {}): string =>
-  (STRINGS[key] ?? key).replace(/\{(\w+)\}/g, (_, name) => String(values[name] ?? ''));
+// The control plane reads these through next-intl, which needs a provider. This
+// is the translator underneath it, on the English messages.
+const t = createTranslator({
+  locale: 'en',
+  messages: {constellation: messages.constellation},
+  namespace: 'constellation',
+});
 
 /** Matches the screenshot this replaced, so the hero keeps its proportions. */
 const HEIGHT = 420;

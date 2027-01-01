@@ -7,7 +7,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { NextIntlClientProvider } from "next-intl";
+import { type AbstractIntlMessages, createTranslator, NextIntlClientProvider } from "next-intl";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConstellationCanvas } from "@/components/constellation";
 import { Constellation } from "@/components/localized-constellation";
@@ -20,7 +20,11 @@ const DATA = {
   ],
   links: [{ source: "a", target: "b", type: "semantic" }],
 };
-const t = (key: string) => key;
+const t = createTranslator({
+  locale: "en",
+  messages: messages as AbstractIntlMessages,
+  namespace: "constellation",
+});
 
 let drawn: string[];
 let frame: FrameRequestCallback | undefined;
@@ -75,20 +79,21 @@ afterEach(() => {
 describe("ConstellationCanvas", () => {
   it("shows the fullscreen toggle unless the caller turns it off", () => {
     const { rerender } = render(<ConstellationCanvas data={DATA} t={t} />);
-    expect(screen.queryByTitle("enterFullscreenTitle")).not.toBeNull();
+    expect(screen.queryByTitle(t("enterFullscreenTitle"))).not.toBeNull();
     rerender(<ConstellationCanvas data={DATA} t={t} allowFullscreen={false} />);
-    expect(screen.queryByTitle("enterFullscreenTitle")).toBeNull();
+    expect(screen.queryByTitle(t("enterFullscreenTitle"))).toBeNull();
   });
 
   it("draws the stats and instructions lines only when the canvas is wide enough", () => {
     const { rerender } = render(<ConstellationCanvas data={DATA} t={t} />);
-    expect(drawFrame()).toEqual(expect.arrayContaining(["hudStats", "instructions"]));
+    const stats = expect.stringMatching(/^2 memories · 2 visible · /);
+    expect(drawFrame()).toEqual(expect.arrayContaining([stats, t("instructions")]));
 
     rerender(<ConstellationCanvas data={DATA} t={t} minChromeWidth={760} />);
     const narrow = drawFrame();
-    expect(narrow).toContain("linkTypeSemantic");
-    expect(narrow).not.toContain("hudStats");
-    expect(narrow).not.toContain("instructions");
+    expect(narrow).toContain(t("linkTypeSemantic"));
+    expect(narrow).not.toContainEqual(stats);
+    expect(narrow).not.toContain(t("instructions"));
   });
 
   it.each([
@@ -96,7 +101,7 @@ describe("ConstellationCanvas", () => {
     ["the docs site's data-theme", () => (document.documentElement.dataset.theme = "dark")],
   ])("follows %s when it changes", async (_name, goDark) => {
     render(<ConstellationCanvas data={DATA} t={t} />);
-    const button = screen.getByTitle("exportSvgTitle");
+    const button = screen.getByTitle(t("exportSvgTitle"));
     const light = button.style.background;
     await act(async () => {
       goDark();
@@ -126,7 +131,7 @@ describe("ConstellationCanvas", () => {
     vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
     vi.mocked(fetch).mockResolvedValue({ blob: async () => new Blob(["logo"]) } as Response);
 
-    fireEvent.click(screen.getByTitle("exportSvgTitle"));
+    fireEvent.click(screen.getByTitle(t("exportSvgTitle")));
     await waitFor(() => expect(shared).toBeDefined());
     expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toEqual([
       "/img/logo.png",
@@ -139,9 +144,12 @@ describe("ConstellationCanvas", () => {
     (name) => {
       const path = resolve(import.meta.dirname, "../../src/components", name);
       const imports = [
-        ...readFileSync(path, "utf8").matchAll(/(?:from|import)\s*\(?\s*["']([^"']+)["']/g),
+        ...readFileSync(path, "utf8")
+          // The build erases type imports.
+          .replace(/^import type .*$/gm, "")
+          .matchAll(/(?:from|import)\s*\(?\s*["']([^"']+)["']/g),
       ];
-      const allowed = ["react", "@chenglou/pretext", "./graph-data"];
+      const allowed = ["react", "@chenglou/pretext"];
       expect(
         imports.map((match) => match[1]).filter((source) => !allowed.includes(source))
       ).toEqual([]);
@@ -158,5 +166,19 @@ describe("Constellation", () => {
     );
     expect(screen.queryByTitle(messages.constellation.enterFullscreenTitle)).not.toBeNull();
     expect(drawFrame()).toContain(messages.constellation.instructions);
+  });
+
+  it("keeps the draw loop running when its parent renders again", () => {
+    const cancel = vi.fn();
+    vi.stubGlobal("cancelAnimationFrame", cancel);
+    const view = () => (
+      <NextIntlClientProvider locale="en" messages={messages}>
+        <Constellation data={DATA} />
+      </NextIntlClientProvider>
+    );
+    const { rerender } = render(view());
+    cancel.mockClear();
+    rerender(view());
+    expect(cancel).not.toHaveBeenCalled();
   });
 });
